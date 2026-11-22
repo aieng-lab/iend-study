@@ -26,9 +26,6 @@ training:
   # AGIEND: 1e-3 at qwen-2B, 3e-4 at qwen-9B (3e-5 failed there).  The MoE has
   # ~3B ACTIVE parameters, so start between the two.
   learning_rate_agiend: 1.0e-4
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
   # float32 weights alone are ~~140GB for this 35B MoE model, before gradients,
   # activations or optimizer state. The study defaulted to float32 everywhere
   # until 2026-08-28 simply because nothing ever forwarded a dtype; small models

@@ -119,14 +119,33 @@ class TestTuneStep:
 
         monkeypatch.setattr(lr_search, "tune_learning_rate", fake)
         overrides, summary = train_stage._tune_lr_for_training(
-            object(), self._args(), backend="gradiend", experiment_dir=tmp_path
+            object(), self._args(), backend="gradiend", experiment_dir=tmp_path, cfg=_cfg()
         )
         assert overrides == {"learning_rate": 5e-6}
         assert calls["initial"] == 1e-6 and calls["probe_steps"] == 150 and calls["experiment_dir"] == str(tmp_path)
         assert summary["status"] == "converged" and summary["best_lr"] == 5e-6
         assert summary["window"] == [1e-6, 2e-5] and summary["initial_lr"] == 1e-6
-        assert summary["probes"] == [{"lr": 1e-6, "state": "converged", "steps_run": 150, "confirmed": True}]
+        assert summary["probes"] == [{"lr": 1e-6, "state": "converged", "steps_run": 150, "confirmed": True,
+                                      "best_score": None, "final_score": None}]
         json.dumps(summary)  # goes into done.json
+
+    def test_a_package_with_lrsearchconfig_gets_every_search_option_in_the_config(self, monkeypatch, tmp_path):
+        """The refactored package REJECTS probe_steps/resolution as loose kwargs (TypeError on the cluster)."""
+        seen = {}
+
+        def fake(trainer, initial, *, experiment_dir, config=None, precheck=None, metadata=None, **train_overrides):
+            seen.update(config=config, extra=train_overrides)
+            return _result("converged", 5e-6, [(1e-6, "converged", 150, True)], window=(1e-6, 2e-5))
+
+        import gradiend.trainer.core.lr_search as lr_search
+
+        monkeypatch.setattr(lr_search, "tune_learning_rate", fake)
+        train_stage._tune_lr_for_training(
+            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500, max_seeds=3), backend="gradiend",
+            experiment_dir=tmp_path, cfg=_cfg(),
+        )
+        assert seen["extra"] == {}
+        assert seen["config"].probe_steps == 150 and seen["config"].probe_seeds == 3
 
     def test_a_probe_is_never_longer_than_the_configured_budget(self, monkeypatch, tmp_path):
         seen = {}
@@ -136,21 +155,46 @@ class TestTuneStep:
             lr_search, "tune_learning_rate",
             lambda trainer, initial, **kw: seen.update(kw) or _result("converged", initial),
         )
-        train_stage._tune_lr_for_training(object(), self._args(1e-5, max_steps=100), backend="actiend", experiment_dir=tmp_path)
+        train_stage._tune_lr_for_training(
+            object(), self._args(1e-5, max_steps=100), backend="actiend", experiment_dir=tmp_path, cfg=_cfg()
+        )
         assert seen["probe_steps"] == 100  # ACTIEND's whole run is 100 steps: the probe is the full run
 
     @pytest.mark.parametrize("status", ["no_convergent_lr", "budget_exhausted"])
-    def test_no_convergent_lr_fails_fast_with_the_trace(self, monkeypatch, tmp_path, status):
+    def test_no_convergent_lr_trains_once_at_the_best_probe_and_says_so(self, monkeypatch, tmp_path, status):
+        from gradiend.trainer.core.lr_search import LRSearchResult, Probe, RunState
+        import gradiend.trainer.core.lr_search as lr_search
+
+        probes = [
+            Probe(lr=1e-6, state=RunState.SLOW, best_score=0.36, final_score=0.36),
+            Probe(lr=2e-6, state=RunState.DEGRADING, best_score=0.13, final_score=-0.12),
+            Probe(lr=1e-5, state=RunState.COLLAPSED, best_score=0.25, final_score=0.02),
+            Probe(lr=1e-3, state=RunState.DIVERGED, best_score=0.9, final_score=float("nan")),
+        ]
+        monkeypatch.setattr(
+            lr_search, "tune_learning_rate",
+            lambda trainer, initial, **kw: LRSearchResult(status, None, probes, bracket=(1e-6, 2e-6)),
+        )
+        overrides, summary = train_stage._tune_lr_for_training(
+            object(), self._args(), backend="gradiend", experiment_dir=tmp_path, cfg=_cfg()
+        )
+        assert overrides == {"learning_rate": 1e-6}  # diverged probe excluded despite its score
+        assert summary["status"] == status and summary["best_lr"] is None
+        assert summary["fallback_lr"] == 1e-6 and "no convergent" in summary["fallback_rule"]
+        json.dumps(summary)
+
+    def test_raises_only_when_no_probe_has_a_score(self, monkeypatch, tmp_path):
         import gradiend.trainer.core.lr_search as lr_search
         from gradiend.trainer.core.lr_search import NoConvergentLearningRate
 
         monkeypatch.setattr(
             lr_search, "tune_learning_rate",
-            lambda trainer, initial, **kw: _result(status, None, [(1e-6, "collapsed", 25, None)], bracket=(1e-7, 2e-7)),
+            lambda trainer, initial, **kw: _result("no_convergent_lr", None, [(1e-6, "diverged", 25, None)]),
         )
-        with pytest.raises(NoConvergentLearningRate, match="lr_search.json") as exc:
-            train_stage._tune_lr_for_training(object(), self._args(), backend="gradiend", experiment_dir=tmp_path)
-        assert exc.value.result.status == status
+        with pytest.raises(NoConvergentLearningRate, match="lr_search.json"):
+            train_stage._tune_lr_for_training(
+                object(), self._args(), backend="gradiend", experiment_dir=tmp_path, cfg=_cfg()
+            )
 
 
 class TestTunedRateIsNeverLost:
@@ -223,7 +267,8 @@ class TestFinishedSearchIsReused:
 
         monkeypatch.setattr(lr_search, "tune_learning_rate", boom)
         overrides, summary = train_stage._tune_lr_for_training(
-            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500), backend="gradiend", experiment_dir=tmp_path
+            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500), backend="gradiend",
+            experiment_dir=tmp_path, cfg=_cfg(),
         )
         assert overrides == {"learning_rate": 5e-6} and summary["reused"] is True
 
@@ -236,6 +281,87 @@ class TestFinishedSearchIsReused:
             lambda trainer, initial, **kw: seen.update(kw) or _result("converged", initial),
         )
         train_stage._tune_lr_for_training(
-            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500), backend="agiend", experiment_dir=tmp_path
+            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500), backend="agiend",
+            experiment_dir=tmp_path, cfg=_cfg(),
         )
-        assert seen["metadata"] == {"backend": "agiend", "probe_steps": 150}
+        assert seen["metadata"] == {"backend": "agiend", "probe_steps": 150, "resolution": "coarse", "probe_seeds": 1}
+
+    def test_probes_use_the_trainings_max_seeds_when_the_package_supports_it(self, monkeypatch, tmp_path):
+        import gradiend.trainer.core.lr_search as lr_search
+
+        seen = {}
+
+        def fake(trainer, initial, *, probe_seeds=1, **kw):
+            seen["probe_seeds"] = probe_seeds
+            seen["metadata"] = kw["metadata"]
+            return _result("converged", initial)
+
+        monkeypatch.setattr(lr_search, "tune_learning_rate", fake)
+        train_stage._tune_lr_for_training(
+            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500, max_seeds=3), backend="gradiend",
+            experiment_dir=tmp_path, cfg=_cfg(),
+        )
+        assert seen["probe_seeds"] == 3 and seen["metadata"]["probe_seeds"] == 3
+
+
+class TestResolutionFlag:
+    def test_cli_flag_reaches_the_pipeline_config(self):
+        src = (ROOT / "run_study.py").read_text(encoding="utf-8")
+        assert '"--tune-lr-resolution"' in src and '"tune_lr_resolution": args.tune_lr_resolution' in src
+
+    def test_slurm_forwards_the_env_var(self):
+        assert "TUNE_LR_RESOLUTION=${TUNE_LR_RESOLUTION:-}" in (ROOT / "slurm" / "study_array.sh").read_text(encoding="utf-8")
+        assert "--tune-lr-resolution" in (ROOT / "slurm" / "_array_task.py").read_text(encoding="utf-8")
+
+    def test_does_not_change_the_config_hash(self):
+        base = _cfg().config_hash()
+        cfg = load_study_config(model="gpt2-small", task="gender_en", suite="core")
+        cfg.raw["cli"] = {"tune_lr": True, "tune_lr_resolution": "fine"}
+        assert cfg.config_hash() == base
+
+    def test_default_is_coarse(self):
+        assert train_stage.tune_lr_resolution(_cfg()) == "coarse"
+
+    def test_explicit_fine(self):
+        cfg = load_study_config(model="gpt2-small", task="gender_en", suite="core")
+        cfg.raw["cli"] = {"tune_lr_resolution": "fine"}
+        assert train_stage.tune_lr_resolution(cfg) == "fine"
+
+    def test_unknown_value_fails_fast(self):
+        cfg = load_study_config(model="gpt2-small", task="gender_en", suite="core")
+        cfg.raw["cli"] = {"tune_lr_resolution": "ultra"}
+        with pytest.raises(ValueError, match="coarse.*fine"):
+            train_stage.tune_lr_resolution(cfg)
+
+    def test_tune_step_forwards_resolution_to_the_search(self, monkeypatch, tmp_path):
+        import gradiend.trainer.core.lr_search as lr_search
+
+        seen = {}
+        monkeypatch.setattr(
+            lr_search, "tune_learning_rate",
+            lambda trainer, initial, **kw: seen.update(kw) or _result("converged", initial),
+        )
+        cfg = load_study_config(model="gpt2-small", task="gender_en", suite="core")
+        cfg.raw["cli"] = {"tune_lr_resolution": "fine"}
+        train_stage._tune_lr_for_training(
+            object(), SimpleNamespace(learning_rate=1e-6, max_steps=500), backend="gradiend",
+            experiment_dir=tmp_path, cfg=cfg,
+        )
+        assert seen["resolution"] == "fine"
+
+    def test_a_converged_coarse_search_is_not_reused_for_a_fine_request(self, tmp_path):
+        """Reuse must not silently serve a coarse answer to a caller that explicitly asked for fine."""
+        _write_search(tmp_path, resolution="coarse")
+        assert train_stage._load_completed_lr_search(
+            tmp_path, backend="gradiend", initial_lr=1e-6, probe_steps=150, resolution="fine"
+        ) is None
+        assert train_stage._load_completed_lr_search(
+            tmp_path, backend="gradiend", initial_lr=1e-6, probe_steps=150, resolution="coarse"
+        ) is not None
+
+    def test_a_failed_coarse_search_is_always_rerun_regardless_of_resolution(self, tmp_path):
+        """no_convergent_lr is never reused -- a fine rerun must actually search again, not short-circuit."""
+        _write_search(tmp_path, status="no_convergent_lr", best_lr=None, resolution="coarse")
+        assert train_stage._load_completed_lr_search(
+            tmp_path, backend="gradiend", initial_lr=1e-6, probe_steps=150, resolution="fine"
+        ) is None

@@ -21,13 +21,15 @@ training:
   max_steps_gradiend: 500
   eval_steps_gradiend: 25
   # ACTIEND converged at 1e-5 (gpt2, llama, qwen, gemma-3-27b) .. 5e-5 (pythia).
-  learning_rate_actiend: 1.0e-5
+  # LR search on gender_en (slurm 4290186_1): pair 2e-4, one-pole M 2e-4, one-pole F 1e-5.
+  # One-pole F converges only up to 5e-5 and M from 5e-5, so 5e-5 is the single value in both windows;
+  # the pair keeps 2e-4. Only the one-pole ACTIEND artifacts get a new hash.
+  learning_rate_actiend_one_pole: 5.0e-5
+  learning_rate_actiend: 2.0e-4
   max_steps_actiend: 100
   eval_steps_actiend: 20
   learning_rate_decoder_actiend: 1.15e-2
   # AGIEND converged at 3e-3 on gpt2/pythia/gemma-2-2b, 1e-3 on qwen-2B.
-  learning_rate_agiend: 1.0e-3
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
+  # LR search on gender_en pair chose 0.5 (slurm 4290186_2); one-pole found no convergent LR.
+  learning_rate_agiend: 5.0e-1
   # float32 (270M): no dtype override, like the other small models.

@@ -1,0 +1,37 @@
+# Gemma 3 1B PT (text-only, like the 270M) + Gemma Scope 2 resid SAEs (all 26 layers, 16k / small L0).
+key: gemma-3-1b-pt
+hf_model: google/gemma-3-1b-pt
+sae_model: google/gemma-3-1b-pt
+sae_release: gemma-scope-2-1b-pt-res-all
+n_layers: 26
+hf_resid_template: "model.layers.{layer}"
+sae_id_template: "layer_{layer}_width_16k_l0_small"
+arch: gemma3
+suite_default: core
+learning_rate: 1.0e-5
+
+training:
+  # LR search on gender_en (slurm 4488243, 2026-10-15/16), pair + both one-pole artifacts: GRADIEND window
+  # [1e-6, 5e-6] -> 2e-6; ACTIEND window [2e-5/3e-5, 1e-4] -> 5e-5; AGIEND has NO convergent LR (below).
+  # This model pads LEFT, so it only runs correctly on the padding-fixed package (artifacts are stamped
+  # label_token_protocol=canonical).
+  learning_rate_gradiend: 2.0e-6
+  max_steps_gradiend: 500
+  eval_steps_gradiend: 25
+  learning_rate_actiend: 5.0e-5
+  max_steps_actiend: 100
+  eval_steps_actiend: 20
+  learning_rate_decoder_actiend: 1.15e-2
+  # AGIEND, shared decoder: no_convergent_lr on every search so far (gender_en on slurm, ravel_country_pair
+  # on workstation2). Pair: ravel_country_pair scored ~0.49-0.50 flat over 1e-3..7e-3 (slow, not converged),
+  # 1e-2 ended degrading, 1e-3 froze -> 5.0e-3, the middle of the flat band, as the one pair LR per model.
+  # One-pole: 1.0e-3 (best score ~0.18 M / 0.10 F on gender_en; 1e-2 degraded for one-pole).
+  # Non-convergence is a result -- rows are kept, flagged.
+  learning_rate_agiend: 5.0e-3
+  learning_rate_agiend_one_pole: 1.0e-3
+  # bfloat16 is Gemma 3's native dtype; the 4B (and larger) run in it. The 270M stays float32.
+  torch_dtype: bfloat16
+  pre_prune:
+    topk: 0.01
+  cga_pre_prune: true
+  cga_accumulate_device: cpu

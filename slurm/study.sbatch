@@ -9,7 +9,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
 #SBATCH --time=24:00:00
-#SBATCH --mail-user=you@example.org
+#SBATCH --mail-user=jonathan.drechsel@uni-passau.de
 #SBATCH --mail-type=FAIL
 
 set -euo pipefail

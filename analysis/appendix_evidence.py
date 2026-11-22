@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -37,10 +38,32 @@ METRICS = (
 
 def _local_path(value: object) -> Path:
     """Resolve paths recorded by either WSL or native-Windows report builds."""
-    text = str(value)
-    if text.startswith("/mnt/") and len(text) > 7 and text[5].isalpha() and text[6:7] == "/":
-        return Path(f"{text[5].upper()}:/{text[7:]}")
-    return Path(text)
+    text = str(value).strip()
+    p = Path(text)
+    if p.exists():
+        return p
+    if os.name == "nt":
+        if text.startswith("/mnt/") and len(text) > 7 and text[5].isalpha() and text[6:7] == "/":
+            win_p = Path(f"{text[5].upper()}:/{text[7:]}")
+            if win_p.exists():
+                return win_p
+    else:
+        if len(text) >= 3 and text[1] == ":" and text[0].isalpha() and text[2] in ("/", "\\"):
+            wsl_p = Path(f"/mnt/{text[0].lower()}/{text[3:].replace(chr(92), '/')}")
+            if wsl_p.exists():
+                return wsl_p
+    if "runs" in p.parts:
+        idx = p.parts.index("runs")
+        rel_p = ROOT.joinpath(*p.parts[idx:])
+        if rel_p.exists():
+            return rel_p
+    if os.name == "nt":
+        if text.startswith("/mnt/") and len(text) > 7 and text[5].isalpha() and text[6:7] == "/":
+            return Path(f"{text[5].upper()}:/{text[7:]}")
+    else:
+        if len(text) >= 3 and text[1] == ":" and text[0].isalpha() and text[2] in ("/", "\\"):
+            return Path(f"/mnt/{text[0].lower()}/{text[3:].replace(chr(92), '/')}")
+    return p
 
 
 def _number(value: object) -> bool:
@@ -382,13 +405,13 @@ def _write_sae_variant_figure(out: Path, tables: dict[str, pd.DataFrame]) -> Pat
             values_seen.extend(series.dropna().tolist())
             for bar, value in zip(bars, values):
                 if np.isfinite(value):
-                    ax.text(bar.get_x() + bar.get_width() / 2, value, f"{value:.1f}", ha="center", va="bottom", fontsize=7, rotation=90)
+                    ax.text(bar.get_x() + bar.get_width() / 2, value, f"{value:.1f}", ha="center", va="bottom", fontsize=6, rotation=90)
         if values_seen:
             low, high = 0, max(values_seen)
             pad = max(1.0, 0.12 * (high - low))
             ax.set_ylim(low - pad, high + 2.2 * pad)
         ax.set_ylabel(title, fontsize=12)
-        ax.set_xticks(range(len(models)), [MODEL_LATEX.get(model, model) for model in models], fontsize=10)
+        ax.set_xticks(range(len(models)), [MODEL_LATEX.get(model, model) for model in models], fontsize=10, rotation=45, ha="right")
         ax.grid(axis="y", alpha=0.25)
     fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=4, frameon=True, fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, 0.86))

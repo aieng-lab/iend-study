@@ -470,3 +470,23 @@ def test_pair_qualify_keeps_short_id_when_one_pole_encoder_exists():
         ]
     }
     assert pair_qualify_method_id(results, "gradiend:F") == "gradiend:F"
+
+
+def test_appendix_evidence_local_path_cross_platform(tmp_path):
+    from pathlib import Path
+    import os
+    from analysis.appendix_evidence import _local_path
+
+    # An existing file should always resolve directly regardless of OS
+    sample_file = tmp_path / "results.json"
+    sample_file.touch()
+    assert _local_path(str(sample_file)) == sample_file
+
+    # WSL path resolving on Windows
+    wsl_sample = "/mnt/c/Git/gradiend-sae/runs/test/results.json"
+    if os.name == "nt":
+        assert _local_path(wsl_sample) == Path("C:/Git/gradiend-sae/runs/test/results.json")
+    else:
+        # On POSIX / WSL, a /mnt/ path that doesn't exist should remain a POSIX /mnt/ path, not be mangled into C:/
+        assert str(_local_path(wsl_sample)).startswith("/mnt/c/")
+

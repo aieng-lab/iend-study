@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
 
 def _snippet() -> str:
     text = (ROOT / "slurm" / "study_array.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
-    match = re.search(r'ARRAY_THROTTLE="\$\{ARRAY_THROTTLE:-3\}".*?\nwith_array_throttle\(\) \{.*?\n\}\n', text, re.S)
+    match = re.search(r'ARRAY_THROTTLE="\$\{ARRAY_THROTTLE:-8\}".*?\nwith_array_throttle\(\) \{.*?\n\}\n', text, re.S)
     assert match, "throttle block not found in study_array.sh"
     return match.group(0)
 
@@ -30,14 +30,14 @@ def _run(spec, throttle=None):
     )
 
 
-def test_default_cap_is_three():
+def test_default_cap_is_eight():
     out = _run("0-4")
-    assert out.returncode == 0 and out.stdout == "0-4%3"
+    assert out.returncode == 0 and out.stdout == "0-4%8"
 
 
 @pytest.mark.parametrize("spec", ["0", "0-27", "0,2,5-7", "3-3"])
 def test_appends_to_any_plain_spec(spec):
-    assert _run(spec).stdout == f"{spec}%3"
+    assert _run(spec).stdout == f"{spec}%8"
 
 
 def test_custom_cap():

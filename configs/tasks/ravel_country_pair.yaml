@@ -1,0 +1,12 @@
+# TWO-class slice of ravel_country (united_states vs china) for AGIEND LR-search diagnostics on Gemma-3:
+# exactly one pair artifact, no one-pole artifacts. Reuses the base ravel_country CSV (the builder only
+# requires that every listed class has rows). Not a main-study task: hidden from list_tasks()/TASKS=all.
+study_hidden: true
+id: ravel_country_pair
+extends: ravel_country
+classes: [united_states, china]
+ablations:
+  pair: true
+  one_pole: false
+training:
+  source: both

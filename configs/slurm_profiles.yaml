@@ -3,20 +3,48 @@
 # These are scheduling policy, not scientific study config, so they live
 # outside configs/models/ and do not alter experiment/config hashes.
 # An explicit SLURM_PROFILE always overrides this table.
+# Defaults use the 48 GiB tier (L40/L40S, A100, H200). Models <= ~2B use small-rtx-l40-1x (RTX 3090 viserion,
+# L40 skadi, L40S corellia; never A100/H200, which stay free for 8B+ models). RTX was banned on 2026-10-16 while
+# viserion's GPUs were lost; slurm/study_run.sh now fails a job whose GPU is unusable instead of running on CPU.
 defaults:
-  gradiend: gpumem-24-1x
-  actiend: gpumem-24-1x
-  sae: gpumem-24-1x
-  caa: gpumem-24-1x
-  cga: gpumem-24-1x
-  caga: gpumem-24-1x
-  agiend: gpumem-24-1x
+  gradiend: gpumem-48-1x
+  actiend: gpumem-48-1x
+  sae: gpumem-48-1x
+  caa: gpumem-48-1x
+  cga: gpumem-48-1x
+  caga: gpumem-48-1x
+  agiend: gpumem-48-1x
+  reft_r1: gpumem-48-1x
 
 models:
   # Small float32 models comfortably fit the normal study floor.
-  pythia-70m-deduped: {}
-  gpt2-small: {}
-  gemma-3-270m: {}
+  pythia-70m-deduped:
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
+  gpt2-small:
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
+  gemma-3-270m:
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
 
   # 2B, bfloat16 -- unlike qwen3.5-9b-base/35b-a3b-base, does not need the cluster's
   # 141 GiB tier for any method (chosen specifically as the Qwen datapoint
@@ -32,118 +60,168 @@ models:
   # methods are unmeasured but comment history suggested the 24 GiB floor
   # might also be tight for them -- revisit if any of them OOM too.
   qwen3.5-2b-base:
-    cga: gpumem-48-1x
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
 
-  # 2B bfloat16 (same size class as qwen3.5-2b-base): UNMEASURED, estimated to fit
-  # a 48 GiB L40S for every method.  Revisit after the first real runs.
+  # 2B bfloat16 (same size class as qwen3.5-2b-base). MEASURED peak 17.6 GiB (CGA causal), so it fits the 24 GiB
+  # RTX 3090; it also ran on the workstations (24 GiB RTX 4090). Small-model profile: RTX 3090 / L40 / L40S only.
   gemma-2-2b:
-    gradiend: gpumem-48-1x
-    cga: gpumem-48-1x
-    caga: gpumem-48-1x
-    agiend: gpumem-48-1x
-    actiend: gpumem-48-1x
-    sae: gpumem-48-1x
-    caa: gpumem-48-1x
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
 
-  # Gradient-space methods are deliberately placed above activation-space
-  # methods. GRADIEND gets an H200 for every 4B+ model: this is intentionally
-  # safer than its measured minimum because optimizer/evaluation peaks and
-  # method variants can be materially larger than the base-model footprint.
-  # AGIEND requires a backward pass through the backbone to obtain dL/dh;
-  # keep it on the conservative H200 tier until its peak is measured.
+  # 1B bfloat16 (text-only Gemma 3, W ~2 GiB): MEASURED peak 8.4 GiB (GRADIEND train) -> small-model profile.
+  gemma-3-1b-pt:
+    gradiend: small-rtx-l40-1x
+    cga: small-rtx-l40-1x
+    caga: small-rtx-l40-1x
+    agiend: small-rtx-l40-1x
+    reft_r1: small-rtx-l40-1x
+    actiend: small-rtx-l40-1x
+    sae: small-rtx-l40-1x
+    caa: small-rtx-l40-1x
+
+  # gradiend/agiend were pinned to the H200-only tier (gpumem-141-1x) purely by the same blanket
+  # "every 4B+ model" margin applied to llama-3.1-8b below -- never actually measured at 4B. The one
+  # real data point (llama-3.1-8b GRADIEND, 63.6 GiB) is a MODEL TWICE THIS SIZE and already fits
+  # under 80 GiB with margin. Moved to gpumem-80-1x (2026-10-02): FAITH's single H200 node was queuing
+  # these 4B jobs behind unrelated work for 9+ days (squeue --start showed starts out to Oct 11) while
+  # A100s sat available; >=80 GiB matches H200 too, so this only ADDS eligible nodes, it removes none.
+  # If this OOMs (a clean, loud failure, not a silent wrong result) use gpumem-80-2x, not an H200.
   gemma-3-4b-pt:
-    gradiend: gpumem-141-1x
+    gradiend: gpumem-80-1x
     cga: gpumem-80-1x
     caga: gpumem-48-1x
-    agiend: gpumem-141-1x
+    agiend: gpumem-80-1x
+    reft_r1: gpumem-48-1x
     actiend: gpumem-48-1x
     sae: gpumem-48-1x
     caa: gpumem-48-1x
 
-  # Measured isolated peaks: GRADIEND 63.6/70.4 GiB and ACTIEND 31.2/35.4 GiB
-  # for Llama/Qwen respectively.  Keep GRADIEND on H200 because its causal
-  # evaluation can peak above the isolated measurement.  ACTIEND has >44 GiB
-  # of headroom on an 80 GiB A100 and should not consume an H200.
+  # NO H200 BY DEFAULT (2026-10-02, user directive): FAITH has a single H200 node, so pinning to
+  # gpumem.141gib queued jobs for 9+ days while A100s sat free. Everything below targets 80 GiB GPUs
+  # (A100 SXM; H200 still matches the constraint). Where one A100 is too small, the job gets SEVERAL
+  # A100s and the backbone is sharded: with 2+ visible GPUs and no explicit
+  # training.base_model_device_map the study passes 'auto' (study.config.effective_base_model_device_map,
+  # runtime-only, not in any hash); the package then keeps GPU 0 for the GRADIEND head
+  # (max_memory {0: 0GiB}) and HF balances the bf16 weights -- and with them the layers-only weight
+  # gradients -- over GPUs 1..N-1. A multi-GPU request needs that many 80 GiB GPUs on ONE node.
+  # Sizes below are bf16 weights W and layers-only grads G ~= W; per-GPU = (W+G)/(N-1) + activations.
+  # Every OOM is a loud failure, never a silent wrong number: bump N, do not go back to H200.
+  #
+  # 8-9B: MEASURED bf16 peaks from the slurm [cost] lines (qwen3.5-9b / llama-3.1-8b): GRADIEND train
+  # 41.6 / 32.1, GRADIEND causal 34.5 / 59.0, AGIEND train 38.4, ACTIEND <= 46.0, CGA causal 29.5,
+  # SAE/CAA <= 35 GiB. The old 63.6/70.4 GiB figures were float32-era (training.torch_dtype never took
+  # effect before 2026-09-17). Everything fits ONE A100; CGA keeps its ~26 GiB encoder on the host.
   llama-3.1-8b:
-    gradiend: gpumem-141-1x
-    # CGA retains its unused model-width encoder on the host (~26 GiB) while
-    # streaming gradients through the H200 backbone.  64G host RAM was
-    # cgroup-OOM-killed in 4098622 before Python could report a CUDA error.
-    cga: gpumem-141-host128-1x
-    # Measured Llama CAGA gender_en peak is 31.69 GiB.  It needs a backward
-    # pass but not CGA's model-width gradient accumulator, so an 80-GiB A100
-    # retains ample headroom without consuming an H200.
-    caga: gpumem-80-1x
-    agiend: gpumem-141-1x
+    gradiend: gpumem-80-1x
+    cga: gpumem-80-host128-1x
+    caga: gpumem-48-1x
+    agiend: gpumem-80-1x
+    reft_r1: gpumem-48-1x
     actiend: gpumem-80-1x
-    sae: gpumem-80-1x
+    sae: gpumem-48-1x
     caa: gpumem-48-1x
   qwen3.5-9b-base:
-    gradiend: gpumem-141-1x
-    cga: gpumem-141-host128-1x
-    caga: gpumem-80-1x
-    agiend: gpumem-141-1x
+    gradiend: gpumem-80-1x
+    cga: gpumem-80-host128-1x
+    caga: gpumem-48-1x
+    agiend: gpumem-80-1x
+    reft_r1: gpumem-48-1x
     actiend: gpumem-80-1x
-    sae: gpumem-80-1x
+    sae: gpumem-48-1x
     caa: gpumem-48-1x
 
-  # At 27B, BF16 weights are ~54 GiB. A real CGA pre-prune on one H200 reached
-  # 137.6 GiB allocated and OOMed. Weight-gradient methods therefore use the
-  # package's explicit 3-GPU device-map path; the remaining methods stay
-  # unsharded.
+  # Mistral-7B and DeepSeek-R1-Distill-Llama-8B: Llama-sized (7.2B / 8.0B), so the MEASURED llama-3.1-8b /
+  # qwen3.5-9b figures above apply -- everything fits ONE A100.
+  mistral-7b:
+    gradiend: gpumem-80-1x
+    cga: gpumem-80-host128-1x
+    caga: gpumem-48-1x
+    agiend: gpumem-80-1x
+    reft_r1: gpumem-48-1x
+    actiend: gpumem-80-1x
+    sae: gpumem-48-1x
+    caa: gpumem-48-1x
+  deepseek-r1-distill-llama-8b:
+    gradiend: gpumem-80-1x
+    cga: gpumem-80-host128-1x
+    caga: gpumem-48-1x
+    agiend: gpumem-80-1x
+    reft_r1: gpumem-48-1x
+    actiend: gpumem-80-1x
+    sae: gpumem-48-1x
+    caa: gpumem-48-1x
+
+  # 27B dense: W ~54 GiB. Activation-space methods MEASURED on one H200 (gemma / qwen): CAGA 54.2 / 57.5,
+  # SAE 53.1 / 56.3, CAA 52.4 / 53.1, ACTIEND tune 50.3 GiB. That is too close to one A100's ~79 GiB
+  # (on one A100 gemma-27b ACTIEND got partly offloaded to CPU, 2026-10-02) -> TWO A100s, device-mapped.
+  # Offloading is never acceptable: the loaders raise (assert_no_cpu_offload) instead.
+  # Weight-gradient methods: W+G ~105 GiB plus the 1%-projection head; a CGA pre-prune reached
+  # 137.6 GiB on ONE H200 -> 4 A100s on one node (head on GPU 0, ~46 GiB per backbone GPU).
   gemma-3-27b-pt:
-    gradiend: gpumem-141-3x
-    cga: gpumem-141-3x
-    caga: gpumem-141-host128-1x
-    agiend: gpumem-141-3x
-    actiend: gpumem-141-host128-1x
-    sae: gpumem-141-host128-1x
-    caa: gpumem-141-host128-1x
-  # Same shape as gemma-3-27b-pt (dense, bf16 weights ~54 GiB).
+    gradiend: gpumem-80-4x
+    cga: gpumem-80-4x
+    caga: gpumem-80-host128-2x
+    agiend: gpumem-80-4x
+    reft_r1: gpumem-80-4x
+    actiend: gpumem-80-host128-2x
+    sae: gpumem-80-host128-2x
+    caa: gpumem-80-host128-2x
   qwen3.5-27b:
-    gradiend: gpumem-141-3x
-    cga: gpumem-141-3x
-    caga: gpumem-141-host128-1x
-    agiend: gpumem-141-3x
-    actiend: gpumem-141-host128-1x
-    sae: gpumem-141-host128-1x
-    caa: gpumem-141-host128-1x
+    gradiend: gpumem-80-4x
+    cga: gpumem-80-4x
+    caga: gpumem-80-host128-2x
+    agiend: gpumem-80-4x
+    reft_r1: gpumem-80-4x
+    actiend: gpumem-80-host128-2x
+    sae: gpumem-80-host128-2x
+    caa: gpumem-80-host128-2x
 
-  # 35B MoE: bf16 weights ~70 GiB; the layers-only weight gradients (all
-  # experts are in scope) add ~68 GiB, so GRADIEND/CGA do not fit one H200 and
-  # use the 3-GPU device-map path.  The activation-space methods keep the
-  # weights on one H200 (UNMEASURED -- confirm on the first real run).
+  # 35B MoE: W ~70 GiB, all experts in scope so G ~68 GiB -> 4 A100s (~46 GiB per backbone GPU).
+  # Activation-space methods: 70 GiB does not fit one A100 with headroom -> 3 GPUs (W over GPUs 1-2).
+  # UNMEASURED.
   qwen3.5-35b-a3b-base:
-    gradiend: gpumem-141-3x
-    cga: gpumem-141-3x
-    caga: gpumem-141-host128-1x
-    agiend: gpumem-141-host128-1x
-    actiend: gpumem-141-host128-1x
-    sae: gpumem-141-host128-1x
-    caa: gpumem-141-host128-1x
+    gradiend: gpumem-80-4x
+    cga: gpumem-80-4x
+    caga: gpumem-80-3x
+    agiend: gpumem-80-3x
+    reft_r1: gpumem-80-3x
+    actiend: gpumem-80-3x
+    sae: gpumem-80-3x
+    caa: gpumem-80-3x
 
-  # 70B DRAFT: bf16 weights alone (~141 GiB) exceed one H200, so every method
-  # is multi-GPU.  With the device map GPU 0 holds no backbone weights, so
-  # 3 GPUs = 2 backbone GPUs (~260 GiB) for the activation-space methods and
-  # 4 GPUs = 3 backbone GPUs (~390 GiB) for weight-gradient methods.  Whether
-  # the SAE/CAA stages honour the sharded loader at this size is UNTESTED.
+  # 70B DRAFT: W ~141 GiB, G ~137 GiB. Kept on H200 because the A100 equivalent needs 5-7 A100s on one
+  # node (weight-gradient) / 4 (activation); add gpumem-80-{6,8}x once the A100 node size is known.
   llama-3.3-70b-instruct:
     gradiend: gpumem-141-4x
     cga: gpumem-141-4x
     caga: gpumem-141-3x
     agiend: gpumem-141-3x
+    reft_r1: gpumem-141-3x
     actiend: gpumem-141-3x
     sae: gpumem-141-3x
     caa: gpumem-141-3x
 
-  # gpt-oss-20b DRAFT (see configs/models/gpt-oss-20b.yaml -- blocked on MXFP4
-  # dequantization).  bf16 after dequantization: ~42 GiB weights + ~40 GiB grads.
+  # gpt-oss-20b DRAFT (see configs/models/gpt-oss-20b.yaml; MXFP4 is dequantized on load).  bf16 after dequantization: ~42 GiB weights + ~40 GiB grads.
   # SAE: 6 layers only (gpt-oss-20b-andyrdt).
   gpt-oss-20b:
-    gradiend: gpumem-141-1x
-    cga: gpumem-141-1x
+    gradiend: gpumem-80-3x
+    cga: gpumem-80-3x
     caga: gpumem-80-1x
     agiend: gpumem-80-1x
+    reft_r1: gpumem-80-1x
     actiend: gpumem-80-1x
     sae: gpumem-80-1x
     caa: gpumem-80-1x

@@ -94,6 +94,96 @@ def lost_local_methods(
     )
 
 
+
+def _slim_causal_dict(c: Any) -> bool:
+    if not isinstance(c, dict):
+        return False
+    changed = False
+    for k in ("strengths", "weaken_strengths"):
+        if k in c:
+            del c[k]
+            changed = True
+    return changed
+
+
+def slim_payload(data: Any) -> tuple[Any, bool]:
+    """Strip massive sample arrays while preserving all scalar metrics and provenance."""
+    if not isinstance(data, dict):
+        return data, False
+    changed = False
+    raw = data.get("raw")
+    if isinstance(raw, dict) and "causal" in raw and isinstance(raw["causal"], dict):
+        rc = raw["causal"]
+        if "summaries" in rc:
+            del rc["summaries"]
+            changed = True
+        for bm_key in ("by_method", "by_method_lms_v1"):
+            bm = rc.get(bm_key)
+            if isinstance(bm, dict):
+                for v in bm.values():
+                    if _slim_causal_dict(v):
+                        changed = True
+
+    for m in data.get("methods") or []:
+        if isinstance(m, dict):
+            ex = m.get("extras")
+            if isinstance(ex, dict) and "causal" in ex:
+                if _slim_causal_dict(ex["causal"]):
+                    changed = True
+            arch = m.get("archived_causal")
+            if isinstance(arch, dict):
+                for v in arch.values():
+                    if isinstance(v, dict):
+                        vex = v.get("extras")
+                        if isinstance(vex, dict) and "causal" in vex:
+                            if _slim_causal_dict(vex["causal"]):
+                                changed = True
+    return data, changed
+
+
+def clean_redundant_causal_summaries(root: Path) -> tuple[int, int]:
+    """Remove redundant causal/summary.json files that duplicate results.json."""
+    n = freed = 0
+    for s in root.rglob("summary.json"):
+        if s.parent.name == "causal":
+            try:
+                sz = s.stat().st_size
+                s.unlink()
+                n += 1
+                freed += sz
+            except OSError:
+                pass
+    return n, freed
+
+
+def slim_all_results(root: Path) -> tuple[int, int]:
+    """Slim existing bloated results.json files under root."""
+    slimmed_n = freed_bytes = 0
+    for r in sorted(root.rglob("results.json")):
+        try:
+            st = r.stat()
+            # If the file is small (< 1MB), it is already slimmed or minimal
+            if st.st_size < 1_000_000:
+                continue
+            data = read_json(r)
+            if not data:
+                continue
+            data, changed = slim_payload(data)
+            if not changed:
+                continue
+            tmp = r.with_name(r.name + ".slim.tmp")
+            content = json.dumps(data, indent=2, ensure_ascii=False)
+            tmp.write_text(content, encoding="utf-8")
+            new_sz = tmp.stat().st_size
+            tmp.replace(r)
+            stamp = st.st_mtime_ns + LOCAL_MERGE_MTIME_SKEW_NS
+            os.utime(r, ns=(stamp, stamp))
+            slimmed_n += 1
+            freed_bytes += max(0, st.st_size - new_sz)
+        except Exception as exc:
+            print(f"smart-merge: could not slim {r}: {exc}", file=sys.stderr)
+    return slimmed_n, freed_bytes
+
 LOCAL_MERGE_MTIME_SKEW_NS = 1_000_000_000
 
 # Keys the merge itself stamps onto ``raw``; they say nothing about the results.
@@ -205,6 +295,31 @@ def supersede_all(root: Path) -> int:
     return 0
 
 
+def prune_superseded(root: Path, days: float) -> int:
+    """Delete ``results.json.superseded`` backups not modified for ``days`` days.
+
+    A ``.superseded`` file is the pre-pull copy of rows the cluster later recomputed
+    (the pull is authoritative for them); once it is a few days old nothing reads it
+    again.  ``.presync`` snapshots are NEVER touched here (they may be the only copy).
+    """
+    import time
+
+    cutoff = time.time() - float(days) * 86400.0
+    n = freed = 0
+    for old in sorted(root.rglob("results.json.superseded")):
+        try:
+            st = old.stat()
+            if st.st_mtime < cutoff:
+                old.unlink()
+                n += 1
+                freed += st.st_size
+        except OSError as exc:  # noqa: BLE001 - cleanup must never fail a sync
+            print(f"smart-merge: could not prune {old}: {exc}", file=sys.stderr)
+    print(f"smart-merge: pruned {n} superseded backup(s) older than {days:g} days "
+          f"({freed / 1e9:.2f} GB freed)")
+    return 0
+
+
 def merge_all(root: Path) -> int:
     snapshots: List[Path] = sorted(root.rglob(f"results.json{SNAPSHOT_SUFFIX}"))
     if not snapshots:
@@ -274,7 +389,8 @@ def merge_all(root: Path) -> int:
             # Quick check 2: the snapshot adds nothing to what was pulled.  Keep the pulled
             # file (and its mtime) so the next rsync skips it.
             unchanged = nothing_to_add(merged, current)
-            if not unchanged:
+            merged, slimmed = slim_payload(merged)
+            if not unchanged or slimmed:
                 pulled_mtime_ns = dest.stat().st_mtime_ns  # the remote's mtime, kept by rsync -a
                 tmp = dest.with_name(dest.name + ".merge.tmp")
                 tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -328,6 +444,11 @@ def main() -> int:
     mode.add_argument("--supersede", action="store_true",
                       help="keep the CURRENT results.json as truth: rename unmerged snapshots to "
                            "results.json.superseded (nothing is deleted)")
+    mode.add_argument("--prune-superseded", type=float, metavar="DAYS",
+                      help="delete results.json.superseded backups older than DAYS days "
+                           "(never touches .presync snapshots)")
+    mode.add_argument("--slim-all", action="store_true",
+                      help="manually scan and slim any bloated results.json under root")
     mode.add_argument("--check", action="store_true",
                       help="list unmerged snapshots and exit 1 if any exist (changes nothing)")
     args = parser.parse_args()
@@ -346,6 +467,13 @@ def main() -> int:
         return snapshot_all(args.root)
     if args.supersede:
         return supersede_all(args.root)
+    if args.prune_superseded is not None:
+        return prune_superseded(args.root, args.prune_superseded)
+    if args.slim_all:
+        clean_redundant_causal_summaries(args.root)
+        n, freed = slim_all_results(args.root)
+        print(f"smart-merge: slimmed {n} results.json ({freed / 1e9:.2f} GB freed)")
+        return 0
     if args.check:
         bad = unresolved_snapshots(args.root)
         for snap in bad:

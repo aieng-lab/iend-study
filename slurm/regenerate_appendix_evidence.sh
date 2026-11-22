@@ -40,6 +40,7 @@ echo "Profile: ${PROFILE}"
 echo "  partition=${SBATCH_PARTITION} cpus=${SBATCH_CPUS} mem=${SBATCH_MEM} time=${SBATCH_TIME} gpu=none"
 echo "Command: ${TRAIN_CMD}"
 
+require_mail_user
 exec sbatch \
   --chdir="${USER_DIR}" \
   --job-name="${JOB_NAME}" \
@@ -50,4 +51,5 @@ exec sbatch \
   --mem="${SBATCH_MEM}" \
   --time="${SBATCH_TIME}" \
   --export=ALL \
+  "${MAIL_ARGS[@]}" \
   "${SLURM_DIR}/analysis.sbatch"

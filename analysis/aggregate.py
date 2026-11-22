@@ -31,10 +31,13 @@ def _iter_results(runs_root: Path):
 
 def _load(path: Path) -> Optional[Dict[str, Any]]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         track_error(exc, context="load results", path=str(path))
         return None
+    from study.lms_view import apply_lms_view
+
+    return apply_lms_view(payload)
 
 
 def _metric_flat(metrics: Any) -> Dict[str, Any]:

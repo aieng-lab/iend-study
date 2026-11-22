@@ -11,6 +11,7 @@ from study.config import StudyConfig, parse_methods_arg
 from results_schema import ENCODER_EVAL_RULES_VERSION, encoder_eval_rules_current
 from study.results_merge import load_previous_results, merge_study_payload
 from study.stages.caa import run_caa_stage
+from study.stages.reft import run_reft_stage
 from study.stages.causal import (
     apply_causal_crow_to_row,
     clear_stale_causal_error_on_encode_row,
@@ -120,6 +121,8 @@ def _default_enabled(cfg: StudyConfig, cli: Dict[str, Any]) -> Set[str]:
         # but on the dL/dh signal, activation-steering causal) -- opt-in.
         if methods_cfg.get("agiend"):
             enabled.add("agiend")
+        # ReFT-r1 is CLI-only opt-in (``--methods reft_r1``, see config.reft_requested);
+        # this branch (no ``--methods``) never enables it.
         for name in ("gradiend", "actiend", "sae", "caa"):
             if name in methods_cfg and not methods_cfg.get(name):
                 enabled.discard(name)
@@ -152,7 +155,7 @@ def _default_enabled(cfg: StudyConfig, cli: Dict[str, Any]) -> Set[str]:
 
 def _trainers_needed_after_train(enabled: Set[str]) -> bool:
     """Whether a stage after training consumes live trainer objects."""
-    return bool({"sae", "caa", "causal", "localization"} & set(enabled))
+    return bool({"sae", "caa", "reft_r1", "causal", "localization"} & set(enabled))
 
 
 def _artifact_backends_to_reload(enabled: Set[str]) -> tuple[str, ...]:
@@ -279,7 +282,7 @@ def _results_config_block(
         "enabled_methods": sorted(
             x
             for x in enabled
-            if x in ("gradiend", "actiend", "actiend_ridge", "sae", "caa", "cga", "caga", "agiend")
+            if x in ("gradiend", "actiend", "actiend_ridge", "sae", "caa", "cga", "caga", "agiend", "reft_r1")
         ),
     }
     if isinstance(opc, (list, tuple)) and opc:
@@ -553,6 +556,12 @@ def write_stage_checkpoint(
     return path
 
 
+def _cli_family(family: Optional[str]) -> Optional[str]:
+    from study.results_merge import _cli_family_for
+
+    return _cli_family_for(family)
+
+
 def _caa_row_is_pair(method_id: Any) -> bool:
     """True for a two-pole CAA method id (``caa:F-M:C:...``), false for one-pole."""
     from study.method_ids import is_pair_key
@@ -733,7 +742,7 @@ def run_deep_pipeline(
             f"preserving {len(preserved)} prior rows from other train splits",
             flush=True,
         )
-    needs_trainers = bool(train_backends or ({"sae", "caa", "causal", "localization"} & enabled))
+    needs_trainers = bool(train_backends or ({"sae", "caa", "reft_r1", "causal", "localization"} & enabled))
     # actiend_pre is opt-in via training.actiend_pre (added to enabled above).
     if train_backends:
         # Do not keep one full HF model per pair/one-pole ablation alive while
@@ -984,6 +993,55 @@ def run_deep_pipeline(
             raw["caa"]["encoder_eval_rules_version"] = ENCODER_EVAL_RULES_VERSION
         checkpoint("caa")
 
+    reft_raw: Dict[str, Any] = {}
+    if "reft_r1" in enabled:
+        reuse_reft = False
+        prev_reft_rows: List[Dict[str, Any]] = []
+        prev_reft_raw: Dict[str, Any] = {}
+        if skip_existing and previous:
+            from study.results_merge import method_family
+
+            prev_reft_rows = [
+                r
+                for r in (previous.get("methods") or [])
+                if _cli_family(method_family(str(r.get("method") or ""))) == "reft_r1"
+            ]
+            prev_reft_raw = (previous.get("raw") or {}).get("reft_r1") or {}
+            # Same reuse contract as CAA, for a one-pole-only family: error-free rows, a
+            # current rules stamp, and the CURRENT protocol version (v1 runs are never reused).
+            from study.stages.reft import reft_protocol_current
+
+            have_reft_all = any(str(r.get("method") or "").endswith(":all") for r in prev_reft_rows)
+            reuse_reft = (
+                have_reft_all
+                and should_reuse_caa_encode(
+                    prev_reft_rows, prev_reft_raw, want_pair=False, want_one_pole=True
+                )
+                and reft_protocol_current(prev_reft_raw)
+                and encoder_eval_rules_current(prev_reft_raw.get("encoder_eval_rules_version"))
+            )
+        if reuse_reft:
+            print("skip-existing: reusing prior ReFT-r1 encode rows (no encode error)", flush=True)
+            method_rows.extend(dict(r) for r in prev_reft_rows)
+            reft_raw = dict(prev_reft_raw)
+            raw["reft_r1"] = {k: v for k, v in reft_raw.items() if not str(k).startswith("_")}
+        else:
+            reft_out = run_reft_stage(
+                cfg,
+                bundle,
+                train_raw_none,
+                fail_fast=fail_fast,
+                previous_reft=(
+                    {"raw": prev_reft_raw, "rows": prev_reft_rows} if prev_reft_rows else None
+                ),
+            )
+            method_rows.extend(reft_out.get("methods") or [])
+            record_stage_errors("reft_r1", reft_out.get("errors"))
+            reft_raw = reft_out.get("raw") or {}
+            raw["reft_r1"] = {k: v for k, v in reft_raw.items() if not str(k).startswith("_")}
+        raw["reft_r1"]["encoder_eval_rules_version"] = ENCODER_EVAL_RULES_VERSION
+        checkpoint("reft_r1")
+
     if "causal" in enabled:
         # Training releases completed trainers eagerly to keep peak VRAM bounded
         # across pair + one-pole ablations. Causal evaluation needs trainer
@@ -1028,6 +1086,7 @@ def run_deep_pipeline(
             train_raw_tensors_by_class=train_raw_tensors_by_class,
             sae_raw=sae_raw,
             caa_raw=caa_raw,
+            reft_raw=reft_raw,
             enabled=enabled,
             previous=previous if skip_existing or refresh_causal else None,
             skip_existing=skip_existing or refresh_causal,
@@ -1109,6 +1168,7 @@ def run_deep_pipeline(
                     "cga_tensor_norm:",
                     "caga:",
                     "agiend:",
+                    "reft_r1:",
                 )
             ):
                 continue

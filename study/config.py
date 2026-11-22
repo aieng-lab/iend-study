@@ -206,6 +206,7 @@ class StudyConfig:
         # ``skip_existing`` here used to make a normal resume look like a suite
         # change (SKIP_EXISTING=0 vs 1), defeating config-aware cache policy.
         hashable = dict(self.raw)
+        reft_on = reft_requested(hashable.get("cli")) or reft_requested(hashable)
         for key in (
             "skip_existing",
             "refresh_causal",
@@ -233,10 +234,30 @@ class StudyConfig:
         cli.pop("no_rerun_orphaned_artifacts", None)
         # Searching the LR is an execution mode: the chosen rate is recorded per artifact (done.json).
         cli.pop("tune_lr", None)
+        cli.pop("tune_lr_resolution", None)
         if cli:
             hashable["cli"] = cli
         else:
             hashable.pop("cli", None)
+        # The ReFT-r1 hyper-parameter block only matters when the family is requested;
+        # keeping it out of every other hash means adding the block to defaults.yaml does
+        # not make any existing task look config-changed.
+        if not reft_on:
+            hashable.pop("reft_r1", None)
+        else:
+            # ``micro_batch_size`` only splits the forward/backward of one optimiser step
+            # (same gradient), so it is an execution knob like ``tune_lr``.  Both holders
+            # are copies (``dict(self.raw)`` / ``dict(cli)``), so ``self.raw`` is untouched.
+            for holder in (hashable, hashable.get("cli") or {}):
+                block = holder.get("reft_r1")
+                if isinstance(block, Mapping):
+                    block = {k: v for k, v in block.items() if k != "micro_batch_size"}
+                    if block:
+                        holder["reft_r1"] = block
+                    else:
+                        holder.pop("reft_r1", None)
+            if not hashable.get("cli"):
+                hashable.pop("cli", None)
         blob = json.dumps(hashable, sort_keys=True, default=str)
         return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
 
@@ -245,8 +266,14 @@ class StudyConfig:
         cli_lr: Optional[float] = None,
         *,
         backend: Optional[str] = None,
+        regime: Optional[str] = None,
     ) -> float:
         """Resolve training LR.
+
+        ``regime`` (``"pair"`` | ``"one_pole"``) adds a regime-specific key
+        ``training.learning_rate_{backend}_{regime}`` that outranks the plain
+        ``learning_rate_{backend}`` at the same provenance level (CLI above ``cli_lr``,
+        YAML below it). Without such a key the result is exactly the single per-method LR.
 
         Priority (specificity first, then provenance — the command line always
         beats a YAML default at the same level of specificity):
@@ -274,6 +301,8 @@ class StudyConfig:
                 # Legacy alias used in some task YAMLs (e.g. race.yaml).
                 f"{lr_backend}_learning_rate",
             ]
+            if regime in ("pair", "one_pole"):
+                backend_keys.insert(0, f"learning_rate_{lr_backend}_{regime}")
         for key in backend_keys:
             if key in self.cli_training_keys and t.get(key) is not None:
                 return float(t[key])
@@ -469,12 +498,51 @@ METHOD_FAMILIES = (
     # trained like ACTIEND; steers activations. Opt-in. Completes the 3x2
     # signal×estimator grid (act-grad × learned).
     "agiend",
+    # ReFT-r1 -- AxBench's rank-1 representation finetuning: one LEARNED direction
+    # per residual layer, trained through the frozen LM (``reft_eval.py``). Opt-in
+    # CLI-only: enabled iff ``--methods`` names it (``reft_requested``); no suite lists it.
+    "reft_r1",
 )
 
 PIPELINE_STAGES = (
     "causal",
     "localization",
 )
+
+
+def parse_reft_set(raw: Optional[Sequence[str]]) -> Dict[str, Any]:
+    """Parse repeatable CLI ``--reft-set KEY=VALUE`` entries into typed values.
+
+    VALUE is parsed via ``yaml.safe_load`` (int, float, bool, None/null).
+    Unknown keys fail fast via ``ReftR1Config.from_mapping``.
+    """
+    if not raw:
+        return {}
+    out: Dict[str, Any] = {}
+    for item in raw:
+        for part in str(item).split():
+            part = part.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(f"Invalid --reft-set item {part!r}; expected KEY=VALUE")
+            k, v_str = part.split("=", 1)
+            k = k.strip()
+            v_str = v_str.strip()
+            val = yaml.safe_load(v_str)
+            if v_str in ("None", "none"):
+                val = None
+            out[k] = val
+    return out
+
+
+def reft_requested(cli: Optional[Mapping[str, Any]]) -> bool:
+    """True iff the CLI ``--methods`` filter names ReFT-r1 (the ONLY way to enable it).
+
+    Single predicate shared by the enabled-family decision and ``config_hash``.
+    """
+    methods = parse_methods_arg((cli or {}).get("methods"))
+    return bool(methods) and "reft_r1" in methods
 
 
 def parse_methods_arg(raw: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -544,6 +612,35 @@ def resolve_torch_dtype(value: Any) -> Any:
     return getattr(torch, name)
 
 
+def visible_gpu_count() -> int:
+    """GPUs this process was given, from ``CUDA_VISIBLE_DEVICES`` (Slurm sets it for a gres job).
+
+    Torch-free on purpose (this module is imported by tooling without torch). Unset or empty means
+    "not a scheduled multi-GPU job" and returns 0, so local runs never change behaviour.
+    """
+    import os
+
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw or raw in ("-1", "NoDevFiles"):
+        return 0
+    return len([x for x in raw.split(",") if x.strip()])
+
+
+def effective_base_model_device_map(training: Optional[Mapping[str, Any]]) -> Any:
+    """Configured ``training.base_model_device_map``, or ``"auto"`` when a job holds 2+ GPUs.
+
+    The GPU count is a SCHEDULING decision (``configs/slurm_profiles.yaml``: e.g. qwen3.5-9b GRADIEND
+    on ``gpumem-80-2x`` = two A100s instead of one H200), so it must not touch the experiment config
+    or any hash. A job that was given several GPUs and no explicit map shards the backbone over them
+    (the package reserves GPU 0 for the encoder/decoder head); sharding is placement only, the
+    arithmetic is unchanged. An explicit value (incl. ``False``) always wins.
+    """
+    configured = (training or {}).get("base_model_device_map")
+    if configured is not None:
+        return configured
+    return "auto" if visible_gpu_count() > 1 else None
+
+
 def training_kwargs_from_config(
     cfg: StudyConfig,
     *,
@@ -577,6 +674,12 @@ def training_kwargs_from_config(
         "fail_on_non_convergence",
         "encoder_eval_max_size",
         "encoder_eval_train_max_size",
+        # Balanced-eval override. Absent from existing YAMLs so nothing is
+        # forwarded and historical config_hash / _train_artifact_hash stay
+        # unchanged; explicit ``training.encoder_eval_balance: false`` is
+        # forwarded, while ``training_profiles.build_training_arguments`` keeps
+        # the historical ``True`` protocol for unconfigured runs.
+        "encoder_eval_balance",
         "add_neutral_identity_transitions",
         "add_identity_for_other_classes",
         "activation_site",
@@ -585,9 +688,9 @@ def training_kwargs_from_config(
         "actiend_target_site",
         "prediction_objective",
         # Decoder-only label-token convention. Absent from every config, so
-        # nothing is forwarded: new runs take the package default ("canonical")
+        # nothing is forwarded: new runs take the package default ("first_differing_token")
         # and reloads follow each artifact's own stamp. Set
-        # ``training.label_token_protocol: legacy`` only to reproduce an old run.
+        # ``training.label_token_protocol: no_leading_space`` only to reproduce an old run.
         "label_token_protocol",
         "signal",
         "signal_scope",
@@ -603,6 +706,13 @@ def training_kwargs_from_config(
         # (IEND_THEORY_PLAN 2.7).
         "optim",
         "sgd_momentum",
+        # Adam/AdamW epsilon. Absent from every current config, so nothing is forwarded and no hash shifts.
+        # Needed when the reconstruction target is tiny (AGIEND on Gemma-3: loss ~1e-9..1e-8), where the
+        # package default 1e-8 is larger than the gradients and damps the updates.
+        "adam_epsilon",
+        # AGIEND input normalisation (``running_rms`` like ACTIEND). Absent from every current config, so nothing
+        # is forwarded and no hash shifts; consumed (popped) by ``training_profiles.build_training_arguments``.
+        "agiend_signal_scale",
         # Large-model loading. Absent from every current config, so this
         # forwards nothing and no existing artifact hash shifts. The package
         # defaults to float32 and no device_map, which is what every run so far
@@ -610,6 +720,13 @@ def training_kwargs_from_config(
         "base_model_device_map",
     ]
     out: Dict[str, Any] = {k: t[k] for k in keys if k in t}
+    if "base_model_device_map" not in out:
+        auto_map = effective_base_model_device_map(t)
+        if auto_map is not None:
+            out["base_model_device_map"] = auto_map
+    # Study policy: a backbone that does not fit is sharded across more GPUs (slurm_profiles.yaml),
+    # never offloaded to CPU -- the package default only warns. Runtime-only, in no hash.
+    out["base_model_offload"] = "error"
     # torch_dtype is a torch.dtype in TrainingArguments but a plain string in
     # YAML, so it needs resolving rather than a straight copy. Imported lazily:
     # this module is imported by tooling that must run without torch.

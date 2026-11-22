@@ -90,7 +90,12 @@ def _family_ids(payload: Dict[str, Any], family: str) -> set:
 def completeness(src: Path, dst: Path, family: str, *, allow_missing_rows: bool = False) -> Tuple[bool, str]:
     expected = artifact_cells(dst, family)
     if not expected:
-        return False, f"main tree has no {family}__* artifacts locally (sync first)"
+        # A family computed elsewhere (e.g. closed-form CGA/CAGA run on a workstation) leaves no
+        # artifacts in the main tree to compare against. The screen tree's own finished cells are
+        # then the expected set; the row-inventory checks below still guard against shrinking.
+        expected = artifact_cells(src, family)
+        if not expected:
+            return False, f"neither the main tree nor the screen tree has {family}__* artifacts (sync first)"
     missing = [c for c in expected if not (src / "artifacts" / c / "done.json").is_file()]
     if missing:
         return False, f"{len(missing)}/{len(expected)} cells not finished ({', '.join(missing[:3])}...)"
@@ -148,7 +153,11 @@ def comparison(src: Path, dst: Path, family: str) -> str:
 
 
 def promote_payload(dst: Dict[str, Any], src: Dict[str, Any], families: List[str], subdir: str) -> Dict[str, Any]:
-    merged = merge_study_payload(dst, src, enabled=families)
+    # "causal" must be in `enabled`: study.results_merge._merge_causal_raw folds raw.causal.by_method only then, and
+    # without it the promoted rows pointed at the screen tree's checkpoints while the main tree kept the OLD sweeps
+    # (found 2026-10-22 on gemma-2-2b/postfix). Only entries of the promoted families' backends are merged; other
+    # families' sweeps stay untouched, and replaced sweeps of another LMS protocol are archived (by_method_lms_v1).
+    merged = merge_study_payload(dst, src, enabled=list(families) + ["causal"])
     for key in KEEP_TOP_LEVEL:
         if key in dst:
             merged[key] = dst[key]

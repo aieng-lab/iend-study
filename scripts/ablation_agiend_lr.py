@@ -34,7 +34,7 @@ Examples
   python scripts/ablation_agiend_lr.py --smoke                      # plumbing (2 steps)
   python scripts/ablation_agiend_lr.py --models gpt2-small --cases gender_en:M --lrs 1e-5 3e-5
   export TRAIN_CMD='python scripts/ablation_agiend_lr.py --lrs 1e-6 3e-6 1e-5 3e-5 1e-4 --decoder-arms default auto'
-  bash slurm/submit_train.sh gpumem-24-1x
+  bash slurm/submit_train.sh gpumem-48-1x
 """
 
 from __future__ import annotations
@@ -170,7 +170,7 @@ def _run_causal(raw: Mapping[str, Any], *, cfg: Any, bundle: Any,
         return {"error": "no trainer"}
     try:
         model = trainer.get_model().base_model
-        specs = caga_specs_from_model(trainer.get_model())
+        specs = caga_specs_from_model(trainer.get_model(), require_installed=False)
         labeled_df = labeled_df_for_eval(bundle, expand_one_pole=True)
         tcs = [str(c) for c in bundle.classes]
         val_rows = stratified_causal_texts(

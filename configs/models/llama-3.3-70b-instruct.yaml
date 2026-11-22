@@ -26,9 +26,6 @@ training:
   learning_rate_decoder_actiend: 1.15e-2
   # AGIEND shrinks with size (qwen: 1e-3 at 2B, 3e-4 at 9B).
   learning_rate_agiend: 1.0e-4
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
   # float32 weights alone are ~~280GB for this 70B model, before gradients,
   # activations or optimizer state. The study defaulted to float32 everywhere
   # until 2026-08-28 simply because nothing ever forwarded a dtype; small models

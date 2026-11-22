@@ -19,6 +19,7 @@ from study.config import (
     load_study_config,
     normalize_train_ablations,
     parse_methods_arg,
+    reft_requested,
 )
 
 
@@ -125,7 +126,11 @@ def build_jobs(
                 # actiend_ridge is produced by the ACTIEND cell; it is not an
                 # independently trained suite family.
                 if family != "actiend_ridge"
-                and configured.get(family)
+                and (
+                    reft_requested({"methods": methods})
+                    if family == "reft_r1"  # CLI-only family: no suite lists it
+                    else configured.get(family)
+                )
                 and (not requested_set or family in requested_set)
             ]
             for family in families:

@@ -1,15 +1,17 @@
 """Study model presets: HF load id ↔ SAE Lens release ↔ residual hook sites.
 
-Used by the legacy gender script and as a code fallback. Prefer YAML under
-``configs/models/`` via ``run_study.py`` for multi-task runs
-(``runs/{model_key}/{task_id}/``).
+``configs/models/<key>.yaml`` is the source of truth for a model; ``STUDY_MODELS`` below is the
+legacy code registry for the models that predate that. A key that is not in the registry is read
+from its YAML (``study_model_from_yaml``), so a new model needs only its YAML file.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+MODEL_CONFIG_DIR = Path(__file__).resolve().parent / "configs" / "models"
 
 
 @dataclass(frozen=True)
@@ -38,9 +40,11 @@ class StudyModel:
     def sites(self, layer: int) -> Tuple[str, str]:
         """Return ``(hf_module_path, sae_id)`` for resid-post (or equivalent) at ``layer``."""
         L = int(layer)
+        # ``{next_layer}`` serves SAEs trained on ``hook_resid_pre`` of block L+1, which is the output
+        # of the HF module of layer L (e.g. mistral-7b-res-wg).
         return (
-            self.hf_resid_template.format(layer=L),
-            self.sae_id_template.format(layer=L),
+            self.hf_resid_template.format(layer=L, next_layer=L + 1),
+            self.sae_id_template.format(layer=L, next_layer=L + 1),
         )
 
     @property
@@ -63,6 +67,35 @@ class StudyModel:
 
 def _layers(*xs: int) -> Tuple[int, ...]:
     return tuple(int(x) for x in xs)
+
+
+_YAML_REQUIRED = ("hf_model", "n_layers", "hf_resid_template", "sae_id_template", "arch")
+
+
+def study_model_from_yaml(key: str, path: Optional[Path] = None) -> StudyModel:
+    """Build a :class:`StudyModel` from ``configs/models/<key>.yaml`` (the file the runner reads)."""
+    import yaml
+
+    path = Path(path) if path is not None else MODEL_CONFIG_DIR / f"{key}.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    raw: Dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    missing = [f for f in _YAML_REQUIRED if raw.get(f) in (None, "")]
+    if missing:
+        raise ValueError(f"{path} lacks the study-model fields {missing}")
+    layers = raw.get("sae_layers")
+    return StudyModel(
+        key=str(raw.get("key") or key),
+        sae_model=str(raw.get("sae_model") or raw["hf_model"]),
+        hf_model=str(raw["hf_model"]),
+        sae_release=str(raw.get("sae_release") or ""),
+        n_layers=int(raw["n_layers"]),
+        hf_resid_template=str(raw["hf_resid_template"]),
+        sae_id_template=str(raw["sae_id_template"]),
+        arch=str(raw["arch"]),
+        output_dirname=str(raw.get("output_dirname") or f"gender_en_{key.replace('-', '_').replace('.', '_')}"),
+        sae_layers=tuple(int(x) for x in layers) if layers else None,
+    )
 
 
 # ----- registry -----
@@ -223,10 +256,12 @@ def get_study_model(key: Optional[str] = None) -> StudyModel:
             return _ACTIVE
         key = DEFAULT_STUDY_MODEL
     k = str(key).strip()
-    if k not in STUDY_MODELS:
-        known = ", ".join(sorted(STUDY_MODELS))
-        raise ValueError(f"Unknown study model {key!r}. Known: {known}")
-    return STUDY_MODELS[k]
+    if k in STUDY_MODELS:
+        return STUDY_MODELS[k]
+    if (MODEL_CONFIG_DIR / f"{k}.yaml").is_file():
+        return study_model_from_yaml(k)
+    known = ", ".join(sorted(set(STUDY_MODELS) | {p.stem for p in MODEL_CONFIG_DIR.glob("*.yaml")}))
+    raise ValueError(f"Unknown study model {key!r}. Known: {known}")
 
 
 def set_active_model(key_or_model: str | StudyModel) -> StudyModel:

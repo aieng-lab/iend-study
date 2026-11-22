@@ -93,11 +93,40 @@ source "${ROOT}/scripts/_cluster_env.sh"
 : "${IEND_TRAINING_LOGS:=0}"  # 1 = also pull per-step seed training histories
 : "${DECODER_GRIDS:=0}"  # 1 = also pull the split-clean decoder validation/test grids
 
+DEFAULT_PAPER_MODELS=(
+  pythia-70m-deduped
+  gpt2-small
+  gemma-3-1b-pt
+  gemma-2-2b
+  qwen3.5-2b-base
+  gemma-3-4b-pt
+  llama-3.1-8b
+  mistral-7b
+  deepseek-r1-distill-llama-8b
+  qwen3.5-9b-base
+)
+
 DRY_RUN=(--dry-run)
-if [[ "${1:-}" == "--go" || "${1:-}" == "-y" ]]; then
-  DRY_RUN=()
-  shift || true
-fi
+ABLATIONS="${ABLATIONS:-0}"
+ALL_MODELS="${ALL_MODELS:-0}"
+POSITIONAL_ARGS=()
+for arg in "$@"; do
+  case "${arg}" in
+    --go|-y)
+      DRY_RUN=()
+      ;;
+    --ablations)
+      ABLATIONS=1
+      ;;
+    --all-models)
+      ALL_MODELS=1
+      ;;
+    *)
+      POSITIONAL_ARGS+=("${arg}")
+      ;;
+  esac
+done
+set -- "${POSITIONAL_ARGS[@]}"
 
 if [[ "${MODE}" != "analysis" && "${MODE}" != "results" ]]; then
   echo "MODE must be analysis or results (got ${MODE})" >&2
@@ -105,11 +134,10 @@ if [[ "${MODE}" != "analysis" && "${MODE}" != "results" ]]; then
 fi
 
 # Reuse one SSH TCP connection so rsync (and dry-run then --go) share a password.
-# Start an explicit background master instead of relying on ``ssh host true`` to
-# leave one behind.  The snapshot below can take long enough for an interrupted
-# or stale master to otherwise turn the main transfer into a fresh login.
+# Use a short ControlPath without spaces so OpenSSH, Git rsync, and python subprocesses
+# all resolve the socket without path-quoting or argument-splitting issues.
 mkdir -p "${HOME}/.ssh"
-MUX="${HOME}/.ssh/cm-gradiend-sae-%C"
+MUX="${SSH_CONTROL_PATH:-~/.ssh/cm-%C}"
 SSH_MUX=(
   -o ControlMaster=auto
   -o ControlPersist=12h
@@ -120,14 +148,20 @@ SSH_MUX=(
 export RSYNC_RSH="ssh ${SSH_MUX[*]}"
 
 ensure_ssh_master() {
+  local reason="${1:-}"
   if ssh "${SSH_MUX[@]}" -O check "${REMOTE}" >/dev/null 2>&1; then
     return 0
   fi
+  if [[ -n "${reason}" ]]; then
+    echo "SSH connection to ${REMOTE} is down or not established (${reason})." >&2
+  fi
   echo "Opening SSH to ${REMOTE} (one password; reused for 12 h after last use)..."
-  ssh "${SSH_MUX[@]}" -MNf "${REMOTE}"
+  ssh "${SSH_MUX[@]}" -MNf "${REMOTE}" 2>/dev/null || {
+    ssh "${SSH_MUX[@]}" "${REMOTE}" true
+  }
 }
 
-if ! ensure_ssh_master; then
+if ! ensure_ssh_master "initial session setup"; then
   echo "note: SSH multiplexing failed; each rsync may ask for the password again." >&2
   echo "      lasting fix: ssh-copy-id ${REMOTE}" >&2
   unset RSYNC_RSH
@@ -167,13 +201,8 @@ if [[ -n "${MODEL}" ]]; then
   fi
 fi
 if ((${#DRY_RUN[@]} == 0)); then
-  echo "[1/2] merging leftover results.json snapshots under ${MERGE_ROOT} (local, SSH stays open) ..."
   smart_merge "${MERGE_ROOT}" \
     || echo "warning: unmerged snapshots from an earlier pull remain (kept, not overwritten)" >&2
-  echo "[2/2] snapshotting local results.json files before the pull ..."
-  smart_merge --snapshot "${MERGE_ROOT}" \
-    || { echo "ABORT: could not snapshot local results.json files; nothing was pulled." >&2; exit 1; }
-  echo "local snapshot done; starting transfer."
 fi
 
 # Slurm job logs live outside the repository and are short-lived, so pull only
@@ -181,12 +210,12 @@ fi
 # transfer fails or is interrupted, its diagnostic output is still available.
 #
 # SYNC_SLURM_LOGS=0             skip entirely
-# SLURM_LOG_FETCH_DAYS=2        how far back to fetch from the cluster
-# SLURM_LOG_RETENTION_DAYS=2    delete local logs older than this
+# SLURM_LOG_FETCH_DAYS=7        how far back to fetch from the cluster
+# SLURM_LOG_RETENTION_DAYS=7    delete local logs older than this
 if [[ -z "${MODEL}" && -z "${TASK}" && "${SYNC_SLURM_LOGS:-1}" != "0" ]]; then
   : "${REMOTE_LOG_DIR:=${CLUSTER_USER_DIR}/slurm-logs}"
-  : "${SLURM_LOG_FETCH_DAYS:=2}"
-  : "${SLURM_LOG_RETENTION_DAYS:=2}"
+  : "${SLURM_LOG_FETCH_DAYS:=7}"
+  : "${SLURM_LOG_RETENTION_DAYS:=7}"
   LOCAL_LOG_DIR="${LOCAL_REPO}/slurm-logs"
 
   echo
@@ -298,6 +327,16 @@ FILTERS=(
   --exclude='checkpoint-*/'
 )
 
+# Retired result trees: kept on the cluster, but never pulled (they re-appeared locally
+# after every cleanup and were ~6 GB of results.json). Override with
+# SKIP_SUBDIRS="" to pull everything, or list your own (space separated). An explicit
+# OUTPUT_SUBDIR=<name> pull is never skipped, because it already descends into that tree.
+: "${SKIP_SUBDIRS=suite_full suite_full3 full_suite2 suite_s100 youden_orientation_fix old}"
+for _skip in ${SKIP_SUBDIRS}; do
+  [[ "${_skip}" == "${OUTPUT_SUBDIR}" ]] && continue
+  FILTERS+=(--exclude="${_skip}/")
+done
+
 # Seed/model directories contain only train checkpoints and their metadata.
 # Enter them only for the explicit small-IEND-weight sync below.
 if [[ "${IEND_TRAINING_LOGS}" != "1" ]]; then
@@ -313,11 +352,32 @@ if [[ -z "${MODEL}" && -z "${TASK}" ]]; then
   FILTERS+=(--exclude='axbench*/')
 fi
 
+# If not scoped to a single model and not pulling all models, restrict top-level
+# directories to the target paper models plus private/auxiliary dirs starting with _
+if [[ -z "${MODEL}" && "${ALL_MODELS}" != "1" ]]; then
+  FILTERS+=(
+    --include='/_*/'
+    --include='/_*'
+  )
+  for _m in "${DEFAULT_PAPER_MODELS[@]}"; do
+    FILTERS+=(--include="/${_m}/")
+  done
+  FILTERS+=(--exclude='/*')
+fi
+
 # Keep all remaining directories so rsync can reach the small named outputs.
 FILTERS+=(
+  --exclude='results.json'
+  --exclude='causal/summary.json'
   --include='*/'
-  --include='results.json'
   --include='done.json'
+  --include='_gender_en_lr_screen.json'
+  --include='_probe_baseline/*.json'
+  --include='_hybrid_native/*.json'
+  --include='_hybrid_best_layer/*.json'
+  --include='_supervised_iend/*.json'
+  --include='_ig_ixg/*.json'
+  --include='_direction_compare/*.json'
   --include='artifacts/sae/encode_method_rows.json'
   # Small theory-analysis artifacts that are not embedded in results.json.
   --include='causal_seed_rows.csv'
@@ -399,7 +459,6 @@ if [[ "${MODE}" == "analysis" ]]; then
     --include='TABLES.txt'
     --include='metrics.csv'
     --include='decoder_artifacts.json'
-    --include='causal/summary.json'
     --include='plots/***'
   )
 fi
@@ -418,21 +477,94 @@ if ((${#DRY_RUN[@]})); then
   echo "(dry-run; pass --go to copy)"
 fi
 
-# Check the master directly before the critical pull.  The local snapshot ran
-# before SSH was opened, so this should normally reuse the same one connection.
-if [[ -n "${RSYNC_RSH:-}" ]] && ! ensure_ssh_master; then
-  echo "note: SSH master was unavailable before the main transfer; falling back to ordinary SSH." >&2
-  unset RSYNC_RSH
+# ---------------------------------------------------------------------------
+# PHASE 1: Pull small whitelisted files FIRST
+# ---------------------------------------------------------------------------
+# Syncs _hybrid_native/*.json, _probe_baseline/*.json, _direction_compare/*.json,
+# _gender_en_lr_screen.json, done.json, cell_report.csv, metrics.csv, REPORT.md, etc.
+# These files are small and critical. Pulling them first guarantees they arrive
+# even if a subsequent results.json stream drops or is interrupted.
+echo
+echo "Phase 1: Pulling small whitelisted files (ablation JSONs, cell reports, summaries, done.json)..."
+if [[ -n "${RSYNC_RSH:-}" ]]; then
+  ensure_ssh_master "before pulling small whitelisted files" || true
 fi
 
-# --update: a locally smart-merged results.json is stamped 1 s newer than the remote copy it
-# was merged with (smart_merge_pulled_results.py), so it is skipped until the cluster writes
-# it again instead of being re-downloaded and re-merged on every pull.
+RSYNC_RC=0
 rsync -avz --update --human-readable --prune-empty-dirs \
   "${DRY_RUN[@]}" \
   "${FILTERS[@]}" \
   "${SRC_RUNS}" "${DST_RUNS}" \
-  "$@"
+  "$@" || RSYNC_RC=$?
+if [[ "${RSYNC_RC}" == "23" || "${RSYNC_RC}" == "24" ]]; then
+  echo "note: rsync exited ${RSYNC_RC} (partial transfer / files changed on the cluster during the pull); continuing" >&2
+  RSYNC_RC=0
+elif [[ "${RSYNC_RC}" != "0" ]]; then
+  echo "Phase 1 failed with rsync exit code ${RSYNC_RC}" >&2
+  exit "${RSYNC_RC}"
+fi
+
+# ---------------------------------------------------------------------------
+# FAST PATH: --ablations switch
+# ---------------------------------------------------------------------------
+if [[ "${ABLATIONS}" == "1" ]]; then
+  echo
+  echo "Ablations mode: pulling ReFT-r1 results.json for ablation models..."
+  if [[ -n "${RSYNC_RSH:-}" ]]; then
+    ensure_ssh_master "before ReFT-r1 streaming" || true
+  fi
+  for _m in "${DEFAULT_PAPER_MODELS[@]}"; do
+    "${PY_BIN}" scripts/sync_and_slim_results.py \
+      --remote "${REMOTE}" \
+      --remote-repo "${REMOTE_REPO}" \
+      --local-repo "${LOCAL_REPO}" \
+      --model "${_m}" \
+      --subdir "reft_r1" \
+      ${DRY_RUN:+"--dry-run"} || {
+        echo "ReFT-r1 pull failed for ${_m} (fail fast)" >&2
+        exit 1
+      }
+  done
+  if ((${#DRY_RUN[@]} == 0)); then
+    smart_merge "${MERGE_ROOT}"
+  fi
+  echo "Ablations sync complete."
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# PHASE 2: Stream results.json one-by-one (pull, slim, and merge immediately)
+# ---------------------------------------------------------------------------
+STREAM_FAILED=0
+if [[ "${SYNC_RESULTS:-1}" != "0" ]]; then
+  echo
+  echo "Phase 2: Streaming results.json: pull, slim, and merge one-by-one..."
+  if [[ -n "${RSYNC_RSH:-}" ]]; then
+    ensure_ssh_master "before streaming results.json" || true
+  fi
+  STREAM_MODELS_ARGS=()
+  if [[ -n "${MODEL}" ]]; then
+    STREAM_MODELS_ARGS+=(--model "${MODEL}")
+  elif [[ "${ALL_MODELS}" == "1" ]]; then
+    STREAM_MODELS_ARGS+=(--all-models)
+  else
+    STREAM_MODELS_ARGS+=(--models "${DEFAULT_PAPER_MODELS[@]}")
+  fi
+
+  STREAM_RC=0
+  "${PY_BIN}" scripts/sync_and_slim_results.py \
+    --remote "${REMOTE}" \
+    --remote-repo "${REMOTE_REPO}" \
+    --local-repo "${LOCAL_REPO}" \
+    "${STREAM_MODELS_ARGS[@]}" \
+    ${TASK:+--task "${TASK}"} \
+    ${OUTPUT_SUBDIR:+--subdir "${OUTPUT_SUBDIR}"} \
+    ${DRY_RUN:+"--dry-run"} || STREAM_RC=$?
+  if [[ "${STREAM_RC}" != "0" ]]; then
+    STREAM_FAILED=1
+    echo "warning: results.json streaming exited with code ${STREAM_RC} (some files failed; see summary above)" >&2
+  fi
+fi
 
 # ``results.json`` is smart-merged below, but a plain rsync cannot merge the
 # separate SAE encode artifacts of two machines. Keep a tiny, source-namespaced
@@ -450,6 +582,7 @@ if [[ "${SAE_SELECTION_ARCHIVE}" == "1" ]]; then
     fi
   fi
   echo "Archiving compact SAE selection artifacts: ${SAE_SELECTION_SOURCE} -> ${SAE_ARCHIVE_DEST}"
+  mkdir -p "${SAE_ARCHIVE_DEST}"
   rsync -avz --human-readable --prune-empty-dirs \
     "${DRY_RUN[@]}" \
     --include='*/' \
@@ -472,6 +605,15 @@ if ((${#DRY_RUN[@]} == 0)); then
     } >&2
     exit 1
   fi
+  # Retire stale pre-pull backups automatically (0 disables). Only *.superseded are
+  # touched; .presync snapshots are never pruned.
+  if [[ "${SUPERSEDED_KEEP_DAYS:-14}" != "0" ]]; then
+    smart_merge --prune-superseded "${SUPERSEDED_KEEP_DAYS:-14}" "${MERGE_ROOT}" || true
+  fi
+fi
+if [[ "${RSYNC_RC}" != "0" ]]; then
+  echo "ERROR: rsync failed with exit code ${RSYNC_RC} (results were merged first)." >&2
+  exit "${RSYNC_RC}"
 fi
 
 # The language-ID builder runs on the cluster because it downloads and filters OPUS
@@ -608,6 +750,13 @@ else
   python analysis/summarize_runs.py ${MODEL:+--model "${MODEL}"} || \
     echo "note: summarize_runs failed (ok to run manually)"
 fi
+if [[ "${STREAM_FAILED}" == "1" ]]; then
+  echo
+  echo "WARNING: results.json streaming encountered errors on one or more files." >&2
+  echo "         Run 'bash scripts/rsync_analysis.sh --go' again to resume remaining files." >&2
+  exit 1
+fi
+
 echo "SSH master stays up 12 h after last use; rerun --go without typing the password again."
 echo "To skip passwords forever: ssh-copy-id ${REMOTE}"
 echo "Canonical tables: analysis/tables/family/family_overview_all.txt"

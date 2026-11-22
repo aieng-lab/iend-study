@@ -68,7 +68,9 @@ def _rows(results_root: Path, model: str, subdir: str = "") -> Iterable[Dict[str
     for path in sorted(root.glob("*/results.json")):
         try:
             import json
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            from study.lms_view import apply_lms_view
+
+            payload = apply_lms_view(json.loads(path.read_text(encoding="utf-8")))
         except Exception:
             continue
         task = path.parent.name

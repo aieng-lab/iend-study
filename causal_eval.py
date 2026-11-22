@@ -3702,13 +3702,18 @@ def _rebind_row_decoder_headline(row: Dict[str, Any]) -> None:
 
 
 def apply_package_decoder_headlines(results: Dict[str, Any]) -> Dict[str, Any]:
-    """Compatibility no-op retained for existing report/plot call sites.
+    """Single hook every report/plot/table loader calls right after reading a ``results.json``.
 
     Consumers must only read the persisted headline metrics.  Repairing a
     legacy decoder cache is an explicit migration/causal-refresh operation,
     never something a report, plot, or aggregate is allowed to inspect or do.
+
+    It applies the global LMS-protocol view (``study.lms_view``: ``$STUDY_LMS_VIEW`` = v1 / v2 / raw, default v2)
+    so that all tables and figures read the causal scores of ONE protocol.
     """
-    return results
+    from study.lms_view import apply_lms_view
+
+    return apply_lms_view(results)
 
 
 def _factual_p_from_summary(

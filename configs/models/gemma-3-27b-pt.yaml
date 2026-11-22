@@ -16,7 +16,9 @@ training:
   # (left-padding label bug, fixed in the gradiend package 2026-09-25).  1e-6 is
   # the decade centre of the converged range on right-padded models (qwen-2B/9B,
   # llama-8B).  To be settled by the gender_en LR sweep on the fixed package.
-  learning_rate_gradiend: 1.0e-6
+  # LR search on gender_en (slurm 4333219_0, 2026-10-04): 2e-5 for pair and both one-pole artifacts
+  # (convergent window 5e-6..5e-5, corr 0.999).
+  learning_rate_gradiend: 2.0e-5
   max_steps_gradiend: 500
   eval_steps_gradiend: 25
   # gender_en, 2026-09-13/15: ACTIEND 1e-5 / 100 steps and AGIEND 3e-3 / 500 steps
@@ -29,9 +31,6 @@ training:
   eval_steps_actiend: 20
   learning_rate_decoder_actiend: 1.15e-2
   learning_rate_agiend: 3.0e-3
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
   # float32 weights alone are ~~108GB for this 27B model, before gradients,
   # activations or optimizer state. The study defaulted to float32 everywhere
   # until 2026-08-28 simply because nothing ever forwarded a dtype; small models

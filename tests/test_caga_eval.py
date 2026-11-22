@@ -70,6 +70,7 @@ def test_caga_causal_id_pole_shapes():
 
 def test_caga_checkpoint_layer_specs_and_slices_round_trip():
     direction = torch.arange(1, 6, dtype=torch.float32)
+    direction = direction / direction.norm()  # install_cga_direction contract: unit norm
     linear = torch.nn.Linear(1, 5, bias=False)
     with torch.no_grad():
         linear.weight.copy_(direction[:, None])

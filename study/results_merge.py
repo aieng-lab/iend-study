@@ -17,12 +17,74 @@ METHOD_FAMILIES = (
     "cga",
     "caga",
     "agiend",
+    "reft_r1",
 )
 
 PIPELINE_STAGES = (
     "causal",
     "localization",
 )
+
+
+# --------------------------------------------------------------------------- LMS protocol
+# Causal strength selection is gated on the package LMS. LMS protocol 1 is the decoder-only
+# LMS computed without the causal next-token shift; protocol 2 shifts it. Entries and rows
+# without a stamp are protocol 1. A result of one protocol never replaces one of another
+# protocol silently: the superseded entry/row causal block is archived under
+# ``by_method_lms_v<N>`` (raw causal) or ``archived_causal["lms_v<N>"]`` (method rows),
+# and an archive, once written, is never overwritten.
+LMS_PROTOCOL_KEY = "lms_protocol_version"
+LMS_ROW_METRIC = "causal_lms_protocol_version"
+ROW_CAUSAL_ARCHIVE_KEY = "archived_causal"
+
+
+def _as_protocol(value: Any) -> int:
+    try:
+        return int(value) if value is not None else 1
+    except (TypeError, ValueError):
+        return 1
+
+
+def causal_entry_lms_version(entry: Any) -> int:
+    """LMS protocol of a ``raw.causal.by_method`` entry (unstamped = 1)."""
+    if not isinstance(entry, dict):
+        return 1
+    meta = entry.get("meta") or {}
+    return _as_protocol(meta.get(LMS_PROTOCOL_KEY, entry.get(LMS_PROTOCOL_KEY)))
+
+
+def row_causal_lms_version(row: Any) -> int:
+    """LMS protocol of a method row's causal metrics (unstamped = 1)."""
+    metrics = (row or {}).get("metrics") or {} if isinstance(row, dict) else {}
+    return _as_protocol(metrics.get(LMS_ROW_METRIC))
+
+
+def _row_causal_snapshot(row: Dict[str, Any]) -> Dict[str, Any]:
+    metrics = row.get("metrics") or {}
+    extras = row.get("extras") or {}
+    return {
+        "metrics": {k: v for k, v in metrics.items() if str(k).startswith("causal_")},
+        "extras": {
+            k: extras[k] for k in ("causal", "causal_lms_curve") if k in extras
+        },
+    }
+
+
+def archive_row_causal(previous: Dict[str, Any], new: Dict[str, Any], *, new_version: int) -> Dict[str, Any]:
+    """Carry ``previous``'s causal archives into ``new``; archive ``previous``'s causal if superseded.
+
+    ``new`` is modified in place and returned. ``previous`` may be ``new`` itself (an in-place
+    re-attach): its current causal block is snapshotted before being overwritten.
+    """
+    archive = dict(previous.get(ROW_CAUSAL_ARCHIVE_KEY) or {})
+    archive.update(new.get(ROW_CAUSAL_ARCHIVE_KEY) or {})
+    if _row_has_causal_payload(previous):
+        old_version = row_causal_lms_version(previous)
+        if old_version != int(new_version):
+            archive.setdefault(f"lms_v{old_version}", _row_causal_snapshot(previous))
+    if archive:
+        new[ROW_CAUSAL_ARCHIVE_KEY] = archive
+    return new
 
 
 def causal_raw_entry_ok(cres: Any) -> bool:
@@ -112,6 +174,8 @@ def method_family(method_id: str) -> Optional[str]:
         return "caga"
     if base == "agiend" or base.startswith("agiend:"):
         return "agiend"
+    if base.startswith("reft_r1:"):
+        return "reft_r1"
     if base.startswith("gradiend:"):
         return "gradiend"
     if base == "actiend_pre" or base.startswith("actiend_pre:") or base.startswith("actiend_pre|"):
@@ -344,6 +408,9 @@ def merge_method_rows(
         return bool(targeted_splits) and split not in targeted_splits
 
     kept = []
+    # Rows of a re-run family are replaced, but their causal block of another LMS
+    # protocol is carried into the new row's archive (see ``archive_row_causal``).
+    wiped_by_id: Dict[str, Dict[str, Any]] = {}
     for row in previous:
         mid = str(row.get("method") or "")
         if not mid:
@@ -359,6 +426,7 @@ def merge_method_rows(
             continue
         fam = method_family(mid)
         if fam in wipe_families:
+            wiped_by_id[mid] = row
             continue
         # Keep prior rows when this run only produced a family stub error.
         kept.append(row)
@@ -394,6 +462,23 @@ def merge_method_rows(
             continue
         if prev_row is not None and method_eval_row_ok(prev_row) and method_eval_row_ok(row):
             row = _merge_complementary_method_rows(prev_row, row)
+        if prev_row is None and mid in wiped_by_id:
+            row = archive_row_causal(
+                wiped_by_id[mid],
+                dict(row),
+                new_version=(
+                    row_causal_lms_version(row)
+                    if _row_has_causal_payload(row)
+                    else row_causal_lms_version(wiped_by_id[mid])
+                ),
+            )
+        if prev_row is not None:
+            new_version = (
+                row_causal_lms_version(row)
+                if _row_has_causal_payload(row)
+                else row_causal_lms_version(prev_row)
+            )
+            row = archive_row_causal(prev_row, dict(row), new_version=new_version)
         if mid not in by_id:
             order.append(mid)
         by_id[mid] = row
@@ -509,6 +594,13 @@ def _merge_causal_raw(
                 and not causal_raw_entry_ok(val)
             ):
                 continue
+            if prev_val is not None:
+                old_v = causal_entry_lms_version(prev_val)
+                if old_v != causal_entry_lms_version(val):
+                    archive_key = f"by_method_lms_v{old_v}"
+                    archived = dict(out.get(archive_key) or {})
+                    archived.setdefault(mid, prev_val)
+                    out[archive_key] = archived
             by_method[mid] = val
         for mid, val in (new.get("poc_decoder_panels") or {}).items():
             mid = str(mid)

@@ -6,6 +6,7 @@ which costly ACTIEND policy rollouts to execute.
 """
 from __future__ import annotations
 
+import dataclasses
 import gc
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ from caa_eval import (
     run_caa_causal_sweep,
     specs_for_part,
 )
+from reft_eval import load_reft_vectors_payload, reft_encoder_id
 from causal_eval import (
     CausalMethodResult,
     DECODER_EVAL_MAX_SIZE,
@@ -133,6 +135,36 @@ def selected_caa_part_by_validation_detection(
         return None
     # Sentinel makes concat (part=None) distinguishable from an incomplete pool.
     return str(selected["part"]) if selected["part"] is not None else "__concat__"
+
+
+def selected_reft_part_by_validation_detection(
+    method_metrics: Mapping[str, Any],
+    *,
+    cls: str,
+    layers: Sequence[int],
+    backend: str,
+) -> Optional[str]:
+    """ReFT-r1's headline candidate (concat or ``"L<n>"``) via the report's validation lock.
+
+    The candidates are the all-layer concat representation (part=None, if present in
+    method_metrics) plus each layer candidate part=L<n>. If concat_id is not present,
+    only the layers are pooled for backward compatibility.
+    """
+    candidates: List[Dict[str, Any]] = []
+    concat_id = reft_encoder_id(cls, part=None, backend=backend)
+    if isinstance(method_metrics.get(concat_id), Mapping):
+        candidates.append({"method": concat_id, "metrics": dict(method_metrics[concat_id]), "part": None})
+    for layer in layers:
+        part = f"L{int(layer)}"
+        method_id = reft_encoder_id(cls, part=part, backend=backend)
+        metrics = method_metrics.get(method_id)
+        if not isinstance(metrics, Mapping):
+            return None
+        candidates.append({"method": method_id, "metrics": dict(metrics), "part": part})
+    selected = lock_by_validation_detection(candidates)
+    if selected is None:
+        return None
+    return "__concat__" if selected["part"] is None else str(selected["part"])
 
 
 def selected_direction_part_by_validation_detection(
@@ -582,6 +614,7 @@ def run_study_causal(
     train_raw_none_by_class: dict | None = None,
     train_raw_tensors_by_class: dict | None = None,
     caa_raw: dict | None = None,
+    reft_raw: dict | None = None,
     enabled: Optional[Set[str]] = None,
     sae_release: Optional[str] = None,
     sae_layers: Sequence[int] = (),
@@ -617,6 +650,7 @@ def run_study_causal(
     direction_polarity_protocol_version: Optional[int] = None,
     cga_causal_grid_protocol_version: Optional[int] = None,
     agiend_causal_grid_protocol_version: Optional[int] = None,
+    lms_protocol_version: Optional[int] = None,
     layerwise_cga: bool = False,
     layerwise_caga: bool = False,
     primary_only: bool = False,
@@ -681,6 +715,8 @@ def run_study_causal(
                     == int(cga_causal_grid_protocol_version or 1)
                     and int(prior.get("agiend_causal_grid_protocol_version") or 1)
                     == int(agiend_causal_grid_protocol_version or 1)
+                    and int(prior.get("lms_protocol_version") or 1)
+                    == int(lms_protocol_version or 1)
                 ):
                     prior_by_method = dict(prior.get("by_method") or {})
             except Exception:
@@ -696,6 +732,7 @@ def run_study_causal(
             "direction_polarity_protocol_version": direction_polarity_protocol_version,
             "cga_causal_grid_protocol_version": cga_causal_grid_protocol_version,
             "agiend_causal_grid_protocol_version": agiend_causal_grid_protocol_version,
+            "lms_protocol_version": lms_protocol_version,
             "by_method": {**prior_by_method, **current_by_method},
         }
         tmp = progress_path.with_suffix(".json.tmp")
@@ -901,6 +938,8 @@ def run_study_causal(
         sae_raw = {}
     if "caa" not in enabled_set:
         caa_raw = {}
+    if "reft_r1" not in enabled_set:
+        reft_raw = {}
 
     class _StudyCfg:
         n_layers = int(n_model_layers or (max(SAE_LAYERS) + 1 if SAE_LAYERS else 12))
@@ -1763,11 +1802,19 @@ def run_study_causal(
     # Same decode→LMS path as none, but on the tensors checkpoint with all trained
     # sites (activation_modules=None). Encoder rows already use :{cls}:tensors.
     tensors = train_raw_tensors or {}
+    # A re-entered task defers every checkpoint load (``_reload_checkpoint``); the
+    # trainer then holds no model until it is loaded, and ``intervene`` fails with
+    # ``'NoneType' object is not callable`` on ``gradiend.decoder``. Load lazily, once
+    # a group actually needs the model, and release the previous group first.
+    _tensor_open = None
     for backend, raw, class_ids in iter_trainer_class_groups(
         tensors,
         target_classes=TARGET_CLASSES,
         train_raw_by_class=tensors_by_class,
     ):
+        if _tensor_open is not None:
+            release_deferred_trainer_after_causal(*_tensor_open)
+            _tensor_open = None
         if str(backend) not in enabled_set:
             continue
         trainer = raw.get("trainer")
@@ -1813,6 +1860,8 @@ def run_study_causal(
                 f"(all trained sites, use_cache=False) …",
                 flush=True,
             )
+            if load_deferred_trainer_for_causal(trainer, raw, backend):
+                _tensor_open = (trainer, raw, backend)
             try:
                 eval_kw = dict(
                     max_size=DECODER_MAX_SIZE,
@@ -1967,6 +2016,10 @@ def run_study_causal(
                         activation_gate=gate,
                     )
 
+    if _tensor_open is not None:
+        release_deferred_trainer_after_causal(*_tensor_open)
+        _tensor_open = None
+
     # --- ACTIEND / ACTIEND-PRE per-layer (tensors split) ---
     _tensor_map = {
         k: tensors[k]
@@ -1995,8 +2048,14 @@ def run_study_causal(
                 "  skip configured-off ACTIEND gated-all per-layer causal policies",
                 flush=True,
             )
+    _layer_open = None
     for _backend, actiend_tensors, class_ids in actiend_tensor_groups:
+        if _layer_open is not None:
+            release_deferred_trainer_after_causal(*_layer_open)
+            _layer_open = None
         trainer = actiend_tensors["trainer"]
+        if load_deferred_trainer_for_causal(trainer, actiend_tensors, _backend):
+            _layer_open = (trainer, actiend_tensors, _backend)
         exp_dir = Path(
             getattr(getattr(trainer, "args", None), "experiment_dir", None)
             or (OUTPUT_DIR / _run_id(str(_backend), "tensors"))
@@ -2115,6 +2174,9 @@ def run_study_causal(
                     token_selector=ACTIEND_TOK_DEFAULT,
                     activation_gate=ACTIEND_GATE_DEFAULT,
                 )
+    if _layer_open is not None:
+        release_deferred_trainer_after_causal(*_layer_open)
+        _layer_open = None
 
     if sae_raw and not sae_raw.get("error"):
         _sae_causal_sec = CostSection(
@@ -3086,6 +3148,179 @@ def run_study_causal(
             )
             _caa_causal_sec.stop()
 
+    # --- ReFT-r1 residual steering: ONE validation-selected layer per (contrast, class) ---
+    # The learned unit direction w of the selected layer is added as ``strength * w`` (both
+    # signs swept, LMS-gated) through the same sweep CAA uses.  The layer is picked by the
+    # report's validation-Detection lock, so the causal id equals the headline encoding id.
+    reft = reft_raw or {}
+    if reft.get("vectors") and not reft.get("error"):
+        _reft_sec = CostSection("causal:reft_r1", phase="causal", backend="reft_r1").start()
+        _reft_start_idx = len(results)
+        print(
+            "\n  === ReFT-r1 causal (learned rank-1 direction add; tok=all; LMS-gated) ===",
+            flush=True,
+        )
+        model = reft.get("_model")
+        tokenizer = reft.get("_tokenizer")
+        if model is None or tokenizer is None:
+            model, tokenizer = _trainer_model_tok()
+        if model is None or tokenizer is None:
+            raise RuntimeError(
+                "ReFT-r1 causal needs a HF model/tokenizer; trainer reload and "
+                "from_pretrained both failed."
+            )
+        _reft_base_probs, _reft_base_lms = _cached_base_stats(model, tokenizer, meta_rows)
+        _reft_val_base_probs, _reft_val_base_lms = _cached_base_stats(model, tokenizer, val_rows)
+        for backend, vecs in load_reft_vectors_payload(reft.get("vectors") or {}).items():
+            for vector_key, contrast in vecs.contrasts():
+                cls = str(contrast.get("target_class"))
+                if cls not in {str(c) for c in TARGET_CLASSES}:
+                    continue
+                if primary_only:
+                    mm_layers_only = {
+                        k: v
+                        for k, v in (reft.get("method_metrics") or {}).items()
+                        if k != reft_encoder_id(cls, part=None, backend=backend)
+                    }
+                    best_layer = selected_reft_part_by_validation_detection(
+                        mm_layers_only,
+                        cls=cls,
+                        layers=vecs.layers,
+                        backend=backend,
+                    )
+                    parts = ["all"]
+                    if best_layer is not None and best_layer not in ("__concat__", "all"):
+                        parts.append(best_layer)
+                else:
+                    parts = ["all", *[f"L{L}" for L in vecs.layers]]
+                res_all: Optional[CausalMethodResult] = None
+                for part in parts:
+                    mid = reft_encoder_id(cls, part=part, backend=backend)
+                    if mid in _skip_causal:
+                        print(f"  skip-existing: {mid} causal already complete", flush=True)
+                        continue
+                    try:
+                        specs = specs_for_part(vecs, vector_key, part)
+                        print(
+                            f"  {mid}: n_sites={len(specs)} strengths={list(CAA_CAUSAL_STRENGTHS)} …",
+                            flush=True,
+                        )
+                        res = run_caa_causal_sweep(
+                            model, tokenizer, val_rows,
+                            specs=specs, target_class=cls,
+                            strengths=CAA_CAUSAL_STRENGTHS, lms_texts=None,
+                            report_rows=meta_rows, include_random_control=True,
+                            method_id=mid, token_selector="all",
+                            act_policy="prediction", part=part,
+                            base_probs=_reft_val_base_probs, base_lms=_reft_val_base_lms,
+                            r_base_probs=_reft_base_probs, r_base_lms=_reft_base_lms,
+                            reuse_strengthen=_reuse_for(mid),
+                        )
+                        res.backend = backend  # the sweep hardcodes 'caa'; relabel for grouping
+                        res.meta.update(
+                            {
+                                "ablation": contrast.get("ablation"),
+                                "pair": None,
+                                "vector_key": vector_key,
+                                "source": "reft_r1_direction",
+                                "score": "relu_projection",
+                            }
+                        )
+                        results.append(res)
+                        if part == "all":
+                            res_all = res
+                        print(
+                            f"    {mid} strength={res.selected_strength} signed_effect="
+                            f"{None if res.selected is None else round(res.selected.signed_effect, 4)} "
+                            f"lms_ok={None if res.selected is None else res.selected.lms_ok}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        track_error(exc, context=f"{mid} causal")
+                        if fail_fast:
+                            _persist_partial_before_abort()
+                            raise
+                        results.append(
+                            CausalMethodResult(
+                                method=mid, backend=backend, target_class=cls,
+                                strengths=[], selected_strength=None, selected=None,
+                                meta={
+                                    "error": str(exc), "act_policy": "prediction", "part": part,
+                                    "ablation": contrast.get("ablation"), "pair": None,
+                                    "vector_key": vector_key,
+                                },
+                            )
+                        )
+                mid_full = reft_encoder_id(cls, part=None, backend=backend)
+                if mid_full in _skip_causal:
+                    print(f"  skip-existing: {mid_full} causal already complete", flush=True)
+                elif res_all is not None:
+                    res_full = dataclasses.replace(
+                        res_all,
+                        method=mid_full,
+                        meta={**res_all.meta, "part": None},
+                    )
+                    results.append(res_full)
+                    print(
+                        f"    {mid_full} (reused from {res_all.method}) strength={res_full.selected_strength} "
+                        f"signed_effect={None if res_full.selected is None else round(res_full.selected.signed_effect, 4)} "
+                        f"lms_ok={None if res_full.selected is None else res_full.selected.lms_ok}",
+                        flush=True,
+                    )
+                else:
+                    try:
+                        specs = specs_for_part(vecs, vector_key, "all")
+                        print(
+                            f"  {mid_full}: n_sites={len(specs)} strengths={list(CAA_CAUSAL_STRENGTHS)} …",
+                            flush=True,
+                        )
+                        res = run_caa_causal_sweep(
+                            model, tokenizer, val_rows,
+                            specs=specs, target_class=cls,
+                            strengths=CAA_CAUSAL_STRENGTHS, lms_texts=None,
+                            report_rows=meta_rows, include_random_control=True,
+                            method_id=mid_full, token_selector="all",
+                            act_policy="prediction", part=None,
+                            base_probs=_reft_val_base_probs, base_lms=_reft_val_base_lms,
+                            r_base_probs=_reft_base_probs, r_base_lms=_reft_base_lms,
+                            reuse_strengthen=_reuse_for(mid_full),
+                        )
+                        res.backend = backend
+                        res.meta.update(
+                            {
+                                "ablation": contrast.get("ablation"),
+                                "pair": None,
+                                "vector_key": vector_key,
+                                "source": "reft_r1_direction",
+                                "score": "relu_projection",
+                            }
+                        )
+                        results.append(res)
+                        print(
+                            f"    {mid_full} strength={res.selected_strength} signed_effect="
+                            f"{None if res.selected is None else round(res.selected.signed_effect, 4)} "
+                            f"lms_ok={None if res.selected is None else res.selected.lms_ok}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        track_error(exc, context=f"{mid_full} causal")
+                        if fail_fast:
+                            _persist_partial_before_abort()
+                            raise
+                        results.append(
+                            CausalMethodResult(
+                                method=mid_full, backend=backend, target_class=cls,
+                                strengths=[], selected_strength=None, selected=None,
+                                meta={
+                                    "error": str(exc), "act_policy": "prediction", "part": None,
+                                    "ablation": contrast.get("ablation"), "pair": None,
+                                    "vector_key": vector_key,
+                                },
+                            )
+                        )
+        _reft_sec.meta["n_method_rows"] = len(results) - _reft_start_idx
+        _reft_sec.stop()
+
     # --- CAGA activation-gradient steering (closed-form mean; direct CAA path) ---
     # CAGA fits a closed-form dL/dh mean direction from its own (caga) trainer and
     # STEERS activations like CAA (not weight rewrite). It rides the same
@@ -3166,6 +3401,10 @@ def run_study_causal(
                             flush=True,
                         )
                         continue
+                # A re-entered task defers the checkpoint load (train stage
+                # `deferred_model_reload`); without this, get_model() builds a
+                # fresh, randomly initialised decoder and CAGA steers along noise.
+                load_deferred_trainer_for_causal(trainer, raw, backend)
                 try:
                     c_model = trainer.get_model().base_model
                     c_tok = trainer.tokenizer

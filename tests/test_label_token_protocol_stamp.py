@@ -1,7 +1,8 @@
 """Artifacts remember which decoder-only label-token protocol trained them.
 
-New runs use the package default ("canonical"); a reload must follow the artifact's
-own stamp so nothing already trained is re-interpreted (unstamped == "legacy").
+New runs use the package default ("first_differing_token"); a reload must follow the artifact's
+own stamp so nothing already trained is re-interpreted (unstamped == "no_leading_space").
+Stamps written under the old names ("canonical" / "legacy") are read as the new names.
 """
 
 import json
@@ -20,29 +21,29 @@ def _done(tmp_path: Path, extras) -> Path:
     return d
 
 
-def test_unstamped_artifact_is_legacy(tmp_path):
+def test_unstamped_artifact_is_no_leading_space(tmp_path):
     from study.stages.train import artifact_label_token_protocol
 
-    assert artifact_label_token_protocol(_done(tmp_path, {"learning_rate": 1e-5})) == "legacy"
+    assert artifact_label_token_protocol(_done(tmp_path, {"learning_rate": 1e-5})) == "no_leading_space"
 
 
-def test_artifact_without_extras_is_legacy(tmp_path):
+def test_artifact_without_extras_is_no_leading_space(tmp_path):
     from study.stages.train import artifact_label_token_protocol
 
-    assert artifact_label_token_protocol(_done(tmp_path, None)) == "legacy"
+    assert artifact_label_token_protocol(_done(tmp_path, None)) == "no_leading_space"
 
 
-def test_missing_or_unreadable_done_json_is_legacy(tmp_path):
+def test_missing_or_unreadable_done_json_is_no_leading_space(tmp_path):
     from study.stages.train import artifact_label_token_protocol
 
-    assert artifact_label_token_protocol(tmp_path / "does-not-exist") == "legacy"
+    assert artifact_label_token_protocol(tmp_path / "does-not-exist") == "no_leading_space"
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "done.json").write_text("{not json", encoding="utf-8")
-    assert artifact_label_token_protocol(bad) == "legacy"
+    assert artifact_label_token_protocol(bad) == "no_leading_space"
 
 
-@pytest.mark.parametrize("stamp", ["canonical", "legacy"])
+@pytest.mark.parametrize("stamp", ["first_differing_token", "no_leading_space"])
 def test_stamp_round_trips_through_done_json(tmp_path, stamp):
     from study.stages.train import _mark_train_artifact_done, artifact_label_token_protocol
 
@@ -51,10 +52,17 @@ def test_stamp_round_trips_through_done_json(tmp_path, stamp):
     assert artifact_label_token_protocol(d) == stamp
 
 
-def test_unknown_stamp_is_treated_as_legacy(tmp_path):
+@pytest.mark.parametrize("old,new", [("canonical", "first_differing_token"), ("legacy", "no_leading_space")])
+def test_stamp_written_under_the_old_names_is_read_as_the_new_names(tmp_path, old, new):
     from study.stages.train import artifact_label_token_protocol
 
-    assert artifact_label_token_protocol(_done(tmp_path, {"label_token_protocol": "v9"})) == "legacy"
+    assert artifact_label_token_protocol(_done(tmp_path, {"label_token_protocol": old})) == new
+
+
+def test_unknown_stamp_is_treated_as_no_leading_space(tmp_path):
+    from study.stages.train import artifact_label_token_protocol
+
+    assert artifact_label_token_protocol(_done(tmp_path, {"label_token_protocol": "v9"})) == "no_leading_space"
 
 
 def test_config_forwards_the_protocol_only_when_set():
@@ -63,5 +71,5 @@ def test_config_forwards_the_protocol_only_when_set():
     cfg = load_study_config(model="gpt2-small", task="gender_en")
     assert "label_token_protocol" not in training_kwargs_from_config(cfg, backend="gradiend")
 
-    cfg.raw["training"]["label_token_protocol"] = "legacy"
-    assert training_kwargs_from_config(cfg, backend="gradiend")["label_token_protocol"] == "legacy"
+    cfg.raw["training"]["label_token_protocol"] = "no_leading_space"
+    assert training_kwargs_from_config(cfg, backend="gradiend")["label_token_protocol"] == "no_leading_space"

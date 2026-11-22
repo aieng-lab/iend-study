@@ -195,6 +195,7 @@ def shared_training_kwargs(
     kw.setdefault("bias_encoder", True)
     kw.setdefault("fail_on_non_convergence", False)
     kw.setdefault("use_cache", False)
+    kw.setdefault("clm_unalignable_rows", "drop")
     # Study-only CGA policy. Keep it out of the generic config-to-package
     # forwarding path, but carry it into the CGA branch below.
     if is_cga_backend(str(backend or "")):
@@ -224,6 +225,7 @@ def build_training_arguments(
 
     args_kw = dict(shared)
     exclude_embeddings = bool(args_kw.pop("gradiend_exclude_embeddings", False))
+    agiend_signal_scale = args_kw.pop("agiend_signal_scale", None)
     if learning_rate is not None:
         args_kw["learning_rate"] = float(learning_rate)
     args_kw["experiment_dir"] = str(experiment_dir)
@@ -328,7 +330,23 @@ def build_training_arguments(
         # by causal masking, equals the masked-prediction gradient even though the
         # activation item is filled.
         src, _tgt = resolve_actiend_train_sites(source_site, None)
-        args_kw["signal"] = Signal.activation_gradient(token_selector="prediction")
+        if is_agiend_backend(backend) and str(agiend_signal_scale or "").lower() in {"running_rms", "rms"}:
+            # dL/dh is tiny (AGIEND loss 1e-9..1e-8 on Gemma-3), so the reconstruction target is swamped by the
+            # trivial all-zero solution. Per-site running-RMS normalisation of the signal (ACTIEND's remedy) is
+            # applied by ActivationSignalExtractor to ANY signal kind that carries ``scale`` in its options; the
+            # decoder output is mapped back to raw gradient units before steering (_unscale_activation_update).
+            args_kw["signal"] = Signal(
+                "activation_gradient",
+                options={
+                    "token_selector": "prediction",
+                    "scale": "running_rms",
+                    "scale_reduce": "per_site",
+                    "scale_momentum": 0.0,
+                },
+            )
+            meta["agiend_signal_scale"] = "running_rms"
+        else:
+            args_kw["signal"] = Signal.activation_gradient(token_selector="prediction")
         meta["activation_site"] = src
         meta["signal_kind"] = "activation_gradient"
         # Same activation-space scope discipline as ACTIEND (residual layers only).
@@ -452,6 +470,12 @@ def build_training_arguments(
     # Study-side encoder evaluation control, consumed by ``_train_once`` after
     # training. It is not a field of the upstream GRADIEND TrainingArguments.
     args_kw.pop("encoder_bootstrap_auc", None)
+
+    # Preserve the historical study balanced-eval protocol after upstream
+    # gradiend changed TrainingArguments.encoder_eval_balance default to False.
+    # Set here (not in defaults.yaml or shared_training_kwargs) so existing
+    # config_hash and _train_artifact_hash values stay byte-identical.
+    args_kw.setdefault("encoder_eval_balance", True)
 
     return TrainingArguments(**args_kw)
 

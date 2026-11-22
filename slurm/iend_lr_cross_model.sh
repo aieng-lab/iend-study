@@ -40,7 +40,7 @@ GRADIEND_LRS_CSV="${GRADIEND_LRS:-5e-4,1.5e-3,5e-3}"
 SKIP_EXISTING_FLAG="${SKIP_EXISTING:-1}"
 SKIP_CAUSAL_FLAG="${SKIP_CAUSAL:-1}"
 SKIP_LOCALIZATION_FLAG="${SKIP_LOCALIZATION:-1}"
-PROFILE="${SLURM_PROFILE:-gpumem-24-1x}"
+PROFILE="${SLURM_PROFILE:-gpumem-48-1x}"
 PYTHON_BIN="${PYTHON:-python3}"
 
 mode="preview"
@@ -207,7 +207,7 @@ PY
 N_JOBS="$("${PYTHON_BIN}" -c "import json; print(len(json.load(open(r'${SUBMIT_DIR}/job_table.json'))['jobs']))")"
 ARRAY_SPEC="0-$((N_JOBS - 1))"
 # concurrency cap per array (ArrayTaskThrottle); ARRAY_THROTTLE=0 removes it
-ARRAY_THROTTLE="${ARRAY_THROTTLE:-3}"
+ARRAY_THROTTLE="${ARRAY_THROTTLE:-8}"
 [[ "${ARRAY_THROTTLE}" =~ ^[0-9]+$ ]] || { echo "Invalid ARRAY_THROTTLE=${ARRAY_THROTTLE@Q}; expected a non-negative integer (0 = no cap)." >&2; exit 1; }
 if [[ "${ARRAY_THROTTLE}" =~ ^[1-9][0-9]*$ ]]; then ARRAY_SPEC="${ARRAY_SPEC}%${ARRAY_THROTTLE}"; fi
 

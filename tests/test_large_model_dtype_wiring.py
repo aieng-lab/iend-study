@@ -120,8 +120,11 @@ class TestModelConfigsCarryTheDtype:
         "llama-3.3-70b-instruct",
         "qwen3.5-9b-base",
         "qwen3.5-35b-a3b-base",
+        "gemma-3-1b-pt",
         "gemma-3-4b-pt",
         "gemma-3-27b-pt",
+        "mistral-7b",
+        "deepseek-r1-distill-llama-8b",
     )
     SMALL = ("gpt2-small", "pythia-70m-deduped", "gemma-3-270m")
 

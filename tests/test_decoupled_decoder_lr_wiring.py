@@ -230,7 +230,9 @@ class TestCliSurface:
         study_array = (root / "slurm/study_array.sh").read_text(encoding="utf-8")
         submit = (root / "slurm/submit_train.sh").read_text(encoding="utf-8")
 
-        assert 'SBATCH_NICE="${SBATCH_NICE:-1000}"' in study_array
+        # single-GPU bulk arrays default to nice 1000, multi-GPU groups to 100; an explicit SBATCH_NICE wins
+        assert 'SBATCH_NICE_EXPLICIT="${SBATCH_NICE-}"' in study_array
+        assert 'SBATCH_NICE=1000' in study_array and 'SBATCH_NICE=100' in study_array
         assert '--nice="${SBATCH_NICE}"' in study_array
         assert "NICE_ARGS" in submit
         assert '--nice="${SBATCH_NICE}"' in submit
@@ -239,16 +241,18 @@ class TestCliSurface:
 NEW_LARGE_MODELS = (
     "gemma-3-270m", "gemma-3-4b-pt", "gemma-3-27b-pt", "qwen3.5-27b",
     "qwen3.5-35b-a3b-base", "llama-3.3-70b-instruct", "gpt-oss-20b",
+    "gemma-3-1b-pt", "mistral-7b", "deepseek-r1-distill-llama-8b",
 )
 
 
 class TestAgiendDecoderLr:
-    """AGIEND has its own decoder-LR key; the large models set it to the ``auto`` reachability lift."""
+    """AGIEND has its own decoder-LR key. No model config sets it: every model trains AGIEND with a shared
+    decoder, so the AGIEND column is comparable across models (a per-model ``auto`` would not be)."""
 
     @pytest.mark.parametrize("model", NEW_LARGE_MODELS)
-    def test_new_large_models_use_auto_for_agiend_only(self, model):
+    def test_no_model_config_decouples_the_agiend_decoder(self, model):
         cfg = load_study_config(model=model, task="gender_en")
-        assert cfg.learning_rate_decoder(backend="agiend") == "auto"
+        assert cfg.learning_rate_decoder(backend="agiend") is None
         # the other backends keep their own behaviour: GRADIEND shared, ACTIEND its explicit rate
         assert cfg.learning_rate_decoder(backend="gradiend") is None
         assert cfg.learning_rate_decoder(backend="actiend") == pytest.approx(1.15e-2)
@@ -258,8 +262,8 @@ class TestAgiendDecoderLr:
     def test_existing_models_keep_agiend_shared(self, model):
         assert load_study_config(model=model, task="gender_en").learning_rate_decoder(backend="agiend") is None
 
-    def test_reaches_the_training_kwargs_for_agiend_only(self):
-        cfg = load_study_config(model="qwen3.5-27b", task="gender_en")
+    def test_an_explicit_agiend_decoder_lr_reaches_the_training_kwargs_for_agiend_only(self):
+        cfg = _cfg(learning_rate_decoder_agiend="auto")
         assert training_kwargs_from_config(cfg, backend="agiend")["learning_rate_decoder"] == "auto"
         assert "learning_rate_decoder" not in training_kwargs_from_config(cfg, backend="gradiend")
 

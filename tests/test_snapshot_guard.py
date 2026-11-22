@@ -296,3 +296,33 @@ def test_unpromoted_family_still_follows_the_pull(tree):
     assert smart.merge_all(tree) == 0
     row = {m["method"]: m for m in json.loads(results.read_text("utf-8"))["methods"]}
     assert row["caa:A:X"]["metrics"]["encoding_E"] == 0.77   # only the promoted family is pinned
+
+
+def test_all_four_promoted_families_survive_a_pull_with_the_clusters_old_rows(tree):
+    """gemma-2-2b postfix promotion: gradiend/agiend/cga/caga are promoted together, the cluster's
+    main tree still has the pre-fix rows (and no marker), and actiend/caa/sae follow the pull."""
+    fams = ["gradiend", "agiend", "cga", "caga", "actiend"]
+
+    def payload(value, promoted):
+        p = {
+            "status": "ok",
+            "config": {"enabled_methods": fams},
+            "methods": [{"method": f"{f}:A:X", "status": "ok", "metrics": {"encoding_E": value}} for f in fams],
+            "raw": {"causal": {"by_method": {f"{f}:A:X": {"v": value} for f in fams}}},
+        }
+        if promoted:
+            p["raw"]["promoted"] = {f: {"from_subdir": "postfix"} for f in fams[:4]}
+        return p
+
+    results = tree / "m" / "t" / "results.json"
+    _write(results, payload(0.99, True))
+    smart.snapshot_all(tree)
+    _pull(results, payload(0.11, False))
+    assert smart.merge_all(tree) == 0
+    merged = json.loads(results.read_text("utf-8"))
+    row = {m["method"]: m["metrics"]["encoding_E"] for m in merged["methods"]}
+    for f in fams[:4]:
+        assert row[f"{f}:A:X"] == 0.99, f
+        assert merged["raw"]["causal"]["by_method"][f"{f}:A:X"]["v"] == 0.99, f
+    assert row["actiend:A:X"] == 0.11  # not promoted: follows the cluster
+    assert set(merged["raw"]["promoted"]) == set(fams[:4])

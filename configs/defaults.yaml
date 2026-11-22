@@ -4,6 +4,7 @@ schema_version: "1.0"
 training:
   source: alternative
   target: diff
+  clm_unalignable_rows: drop
   # Shared fallback if a backend-specific key is unset.
   learning_rate: 1.0e-5
   # Same LR for every task; backends differ. ACTIEND none-split concat
@@ -171,6 +172,25 @@ causal:
   persist_sample_text: false
   # Optional cap on rows written to samples_*.jsonl (null = all selected samples).
   persist_max_samples: null
+
+# ReFT-r1 (AxBench rank-1 representation finetuning), read only by ``reft_eval.ReftR1Config``.
+# Values are AxBench's (sweep/wuzhengx/2b/l10/lsreft.yaml) except the study knobs below.
+reft_r1:
+  topk: 8
+  coeff_latent_l1_loss: 0.005
+  lr: tune
+  weight_decay: 0.0
+  n_epochs: 100
+  batch_size: 8
+  max_steps: 500
+  grad_clip: 1.0
+  init_value: 0.01
+  max_length: 256
+  seed: 0
+  max_positives: null
+  max_neutrals: 1000
+  rival_negatives: false
+  neutral_supervision: single_token
 
 # Feature suitability S = E × G_causal (see suitability.py / METRIC_FORMULAS).
 suitability:

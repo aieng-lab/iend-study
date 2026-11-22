@@ -53,6 +53,9 @@
 #   analysis/tables/latex_across_models/summary_headline_tables_median.pdf
 #   analysis/tables/latex_across_models/summary_model_task_tables.pdf
 #     (per-model Det./Int. percentage matrices, heatmaps, and auto-rank table)
+#   analysis/tables/latex_across_models/progress_summary.pdf / progress_long.csv
+#     (per model x task x method progress: Det./Int. present, IEND convergence;
+#      written right after the per-model CSVs, SKIP_PROGRESS=1 skips it)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -137,7 +140,9 @@ python_path() {
 # explicit MODELS=... remains a one-off override, but ordinary report refreshes
 # use the completed paper set.  The >=90% companion is allowed to consider the
 # wider ablation-candidate set; its separate source set is wired below.
+MODELS_OVERRIDDEN=0
 if [[ -n "${MODELS:-}" ]]; then
+  MODELS_OVERRIDDEN=1
   PAPER_MODELS="${MODELS}"
 else
   PAPER_MODELS="$("${PYTHON[@]}" analysis/report_model_policy.py --set paper_models --format csv)"
@@ -237,6 +242,11 @@ if [[ "${#CLEAN_MODELS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
+# A model of the paper policy that has not produced any run yet (e.g. gpt-oss-20b) is listed in
+# configs/report_model_sets.json so the tables show it as missing as soon as it exists, but it must not stop
+# the report: it is skipped with a note. An explicit MODELS=... still fails on a typo.
+SKIPPED_NO_RESULTS=()
+KEPT_MODELS=()
 for model in "${CLEAN_MODELS[@]}"; do
   model_subdir="$(model_source_subdir "${model}")"
   source_dir="${RUNS:-${ROOT}/runs}/${model}"
@@ -244,11 +254,34 @@ for model in "${CLEAN_MODELS[@]}"; do
     source_dir="${source_dir}/${model_subdir}"
   fi
   if [[ ! -d "${source_dir}" ]]; then
-    echo "error: no results directory for model '${model}' at ${source_dir}" >&2
-    echo "       expected model id: qwen3.5-9b-base (not qwen3.5-9b)" >&2
+    if [[ "${MODELS_OVERRIDDEN}" == "1" ]]; then
+      echo "error: no results directory for model '${model}' at ${source_dir}" >&2
+      echo "       expected model id: qwen3.5-9b-base (not qwen3.5-9b)" >&2
+      exit 1
+    fi
+    SKIPPED_NO_RESULTS+=("${model}")
+    continue
+  fi
+  KEPT_MODELS+=("${model}")
+done
+if [[ "${#SKIPPED_NO_RESULTS[@]}" -gt 0 ]]; then
+  echo "note: skipping paper-policy models without a results directory yet: ${SKIPPED_NO_RESULTS[*]}"
+  CLEAN_MODELS=("${KEPT_MODELS[@]}")
+  if [[ "${#CLEAN_MODELS[@]}" -eq 0 ]]; then
+    echo "error: none of the paper-policy models has a results directory." >&2
     exit 1
   fi
-done
+  PAPER_MODELS="$(IFS=','; echo "${CLEAN_MODELS[*]}")"
+  MODELS="${PAPER_MODELS}"
+  _kept_candidates=()
+  IFS=',' read -r -a _candidate_arr <<< "${ABLATION_CANDIDATE_MODELS}"
+  for _m in "${_candidate_arr[@]}"; do
+    _skip=0
+    for _s in "${SKIPPED_NO_RESULTS[@]}"; do [[ "${_m}" == "${_s}" ]] && _skip=1; done
+    [[ "${_skip}" == "1" ]] || _kept_candidates+=("${_m}")
+  done
+  ABLATION_CANDIDATE_MODELS="$(IFS=','; echo "${_kept_candidates[*]}")"
+fi
 
 # Default: one stable output directory per model. An explicit OUT is the
 # deliberate escape hatch for callers that really want a combined book.
@@ -436,6 +469,48 @@ for job_index in "${!BOOK_MODELS[@]}"; do
   done
 done
 
+# Progress overview (per model x task x headline method: Det./Int. present, IEND artifacts
+# converged). Reads only the summary_merged CSVs written just above plus the synced done.json
+# files, and is compiled immediately so a later table/figure failure cannot hide it.
+# SKIP_PROGRESS=1 skips it.
+# A one-off MODELS=... run must not overwrite the all-model overview in latex_across_models.
+if [[ "${SKIP_PROGRESS:-0}" != "1" && ( "${MODELS_OVERRIDDEN}" == "0" || "${FORCE_PROGRESS:-0}" == "1" ) ]]; then
+  PROGRESS_OUT="${ROOT}/analysis/tables/latex_across_models"
+  mkdir -p "${PROGRESS_OUT}"
+  PROGRESS_ARGS=(--out "$(python_path "${PROGRESS_OUT}")" --models "$(IFS=','; echo "${CLEAN_MODELS[*]}")")
+  if [[ -n "${RUNS:-}" ]]; then
+    PROGRESS_ARGS+=(--runs "$(python_path "${RUNS}")")
+  fi
+  echo "Regenerating study progress overview ..."
+  "${PYTHON[@]}" analysis/progress_report.py "${PROGRESS_ARGS[@]}"
+  pushd "${PROGRESS_OUT}" >/dev/null
+  set +e
+  case "${ENGINE}" in
+    latexmk)
+      latexmk -g -xelatex -interaction=nonstopmode -halt-on-error progress_summary.tex
+      COMPILE_STATUS=$?
+      [[ "${COMPILE_STATUS}" -eq 0 ]] && latexmk -c progress_summary.tex >/dev/null 2>&1 || true
+      ;;
+    wsl-pdflatex)
+      wsl pdflatex -interaction=nonstopmode -halt-on-error progress_summary.tex
+      COMPILE_STATUS=$?
+      rm -f progress_summary.aux progress_summary.out
+      ;;
+    *)
+      "${ENGINE}" -interaction=nonstopmode -halt-on-error progress_summary.tex
+      COMPILE_STATUS=$?
+      rm -f progress_summary.aux progress_summary.out
+      ;;
+  esac
+  set -e
+  popd >/dev/null
+  if [[ "${COMPILE_STATUS}" -ne 0 || ! -f "${PROGRESS_OUT}/progress_summary.pdf" ]]; then
+    echo "error: failed to compile ${PROGRESS_OUT}/progress_summary.tex (see progress_summary.log)" >&2
+    exit 1
+  fi
+  echo "Wrote ${PROGRESS_OUT}/progress_summary.pdf"
+fi
+
 # Across-model artifacts consume the freshly generated canonical CSVs above.
 # Keeping this after phase 1 prevents a new run from mixing fresh headline
 # tables with stale per-model detail matrices or heatmaps.
@@ -526,7 +601,15 @@ if [[ "${INCLUDE_HEADLINE_SCATTER:-1}" == "1" && "${SKIP_ACROSS_MODELS:-0}" != "
       echo "warning: headline_scatter.pdf omits ${model}: no ${table_csv} (build its tables first)" >&2
     fi
   done
+  # Complete-case family (suffix _cc), OPT-IN: COMPLETE_CASE=1 writes, per model, the methods x tasks
+  # block with the most cells in which every shown method is complete on every shown task. A quick
+  # assessment aid, not a paper figure, so it is never part of the default build.
   "${PYTHON[@]}" analysis/headline_scatter.py --report-mode "${REPORT_MODE}" "${SCATTER_ARGS[@]}"
+  if [[ "${COMPLETE_CASE:-0}" == "1" ]]; then
+    # Its own folder (analysis/figures/complete_case): this is where the complete-case family is read from;
+    # writing it next to the regular figures left that folder stale.
+    "${PYTHON[@]}" analysis/headline_scatter.py --report-mode "${REPORT_MODE}" --complete-case --cc-only       --out "$(python_path "${ROOT}/analysis/figures/complete_case")" "${SCATTER_ARGS[@]}"
+  fi
   # Paired headline figures use precisely the source set recorded by the
   # task-weighted 90%-completion table, never a separately guessed list.
   complete_manifest="${HEADLINE_OUT}/summary_across_models_manifest_complete90.json"

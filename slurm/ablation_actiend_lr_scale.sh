@@ -95,7 +95,7 @@ for model_raw in "${models[@]}"; do
     echo "Submitting ${model} ${case_id}: ${train_cmd}"
     if ! enabled "${DRY_RUN}"; then
       TRAIN_CMD="${train_cmd}" JOB_NAME="${job_name}" \
-        bash "${SCRIPT_DIR}/submit_train.sh" "${SLURM_PROFILE:-gpumem-24-1x}"
+        bash "${SCRIPT_DIR}/submit_train.sh" "${SLURM_PROFILE:-gpumem-48-1x}"
     fi
     submitted=$((submitted + 1))
   done

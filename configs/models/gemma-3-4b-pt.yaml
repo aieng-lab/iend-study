@@ -19,7 +19,9 @@ training:
   # bug, fixed in the gradiend package 2026-09-25), so they say nothing about the
   # LR.  1e-6 is the decade centre of the converged range on right-padded
   # models (qwen-2B/9B, llama-8B).
-  learning_rate_gradiend: 1.0e-6
+  # LR search on gender_en (slurm 4328305_0, valid load, 2026-10-02): pair 2e-6, one-pole F 1e-5,
+  # M 2e-6 -> 2e-6 is the first guess for the other tasks (each still runs its own search).
+  learning_rate_gradiend: 2.0e-6
   max_steps_gradiend: 500
   eval_steps_gradiend: 25
   # ACTIEND: gemma-3-27b converged at 1e-5 (pair corr 0.95 at step 40);
@@ -28,11 +30,12 @@ training:
   max_steps_actiend: 100
   eval_steps_actiend: 20
   learning_rate_decoder_actiend: 1.15e-2
-  # AGIEND: 1e-3 (qwen-2B) .. 3e-3 (gemma-2-2b, gemma-3-27b).
-  learning_rate_agiend: 1.0e-3
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
+  # AGIEND, shared decoder: no_convergent_lr on ravel_country_pair (slurm 5243945). Pair probes: 1e-3 frozen,
+  # 1e-2 slow (still improving), 1.5e-2 slow even at the full 500 steps, 2e-2 degrading, 1e-1 collapsed
+  # -> 1.0e-2 for the pair, the best LR that neither freezes nor degrades. One-pole stays at 1.0e-3 (as 1B).
+  # Non-convergence is a result -- rows are kept, flagged.
+  learning_rate_agiend: 1.0e-2
+  learning_rate_agiend_one_pole: 1.0e-3
   # float32 weights alone are ~~16GB for this 4B model, before gradients,
   # activations or optimizer state. The study defaulted to float32 everywhere
   # until 2026-08-28 simply because nothing ever forwarded a dtype; small models

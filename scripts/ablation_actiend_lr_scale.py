@@ -68,12 +68,12 @@ Examples
   # Full convergence grid (2 models x 2 modes x 6 LRs x 7 cases = 168 cells):
   # split across multiple Slurm jobs by --cases/--models if that's too much for one job.
   export TRAIN_CMD='python scripts/ablation_actiend_lr_scale.py'
-  bash slurm/submit_train.sh gpumem-24-1x
+  bash slurm/submit_train.sh gpumem-48-1x
 
   # Validation run: all 3 seeds, guarded 1e-3 stress cell, and causal eval for
   # checkpoints with min_auc_n_o >= 0.8 (successful + borderline):
   export TRAIN_CMD='python scripts/ablation_actiend_lr_scale.py --all-seeds --max-seeds 3 --include-stress-lr --causal --causal-all-seeds --causal-min-score 0.8'
-  bash slurm/submit_train.sh gpumem-24-1x
+  bash slurm/submit_train.sh gpumem-48-1x
 """
 
 from __future__ import annotations

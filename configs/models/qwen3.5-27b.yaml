@@ -19,18 +19,18 @@ training:
   # UNSCREENED first guesses (decade values), to be settled by the gender_en LR
   # sweep.  Same family as qwen3.5-2b/9b: GRADIEND converged at 1e-6 on both
   # (9B also at 1e-5); ACTIEND at 1e-5 on both.
-  learning_rate_gradiend: 1.0e-6
+  # LR search gender_en (slurm 4346686_0, 2026-10-11): pair converges at NO LR; one-pole windows 2e-5..5e-4 -> 1e-4.
+  learning_rate_gradiend: 1.0e-4
   max_steps_gradiend: 500
   eval_steps_gradiend: 25
-  learning_rate_actiend: 1.0e-5
+  # LR search gender_en (slurm 4406166_0, 2026-10-11): one-pole M window 2e-6..5e-6 -> 2e-6; pair and one-pole F: none.
+  learning_rate_actiend: 2.0e-6
   max_steps_actiend: 100
   eval_steps_actiend: 20
   learning_rate_decoder_actiend: 1.15e-2
   # AGIEND shrinks with size: 1e-3 at qwen-2B, 3e-4 at qwen-9B (3e-5 failed).
-  learning_rate_agiend: 1.0e-4
-  # AGIEND decoder LR: 'auto' (reachability lift, calibrated during training) for the large models
-  # (user directive 2026-09-25); on gpt2/pythia shared and auto gave the same causal effect.
-  learning_rate_decoder_agiend: auto
+  # LR search on gender_en pair chose 1e-2 (slurm 4328879_1, 2026-10-03) -> first guess for other tasks.
+  learning_rate_agiend: 1.0e-2
   # bf16 weights ~54 GiB (float32 would be ~108 GiB).
   torch_dtype: bfloat16
   # Same sharded-loader policy as gemma-3-27b-pt: weights ~54 + weight grads

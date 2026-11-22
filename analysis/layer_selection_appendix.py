@@ -570,6 +570,7 @@ def _write_paired_latex(summary: pd.DataFrame, path: Path) -> None:
 def _plot_paired_deltas(
     paired: pd.DataFrame, path: Path, *, model_order: Sequence[str],
     height_scale: float = 1.0,
+    vertical_pad: float = 1.08,
 ) -> None:
     """Show paired effect distributions rather than an unpaired Det/Int cloud."""
     _configure_paper_font()
@@ -618,7 +619,7 @@ def _plot_paired_deltas(
             _model_label(model), xy=(-0.16, 0.5), xycoords="axes fraction",
             rotation=90, ha="center", va="center", fontsize=10,
         )
-    fig.tight_layout(rect=(0.06, 0.02, 1, 1))
+    fig.tight_layout(rect=(0.06, 0.02, 1, 1), h_pad=vertical_pad)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
 
@@ -683,8 +684,11 @@ def _plot_choice_rates(choices: pd.DataFrame, path: Path) -> None:
     """Plot normal stacked selection proportions, one panel per model."""
     models = list(choices["model"].unique())
     groups = [group for group in DISPLAY_GROUPS if group in set(choices["method_group"])]
-    fig, axes = plt.subplots(1, len(models), figsize=(5.5 * len(models), 4.5), squeeze=False, sharey=True)
-    for axis, model in zip(axes[0], models):
+    from analysis.panel_grid import model_grid, panel_axes
+
+    rows, cols = model_grid(len(models))
+    fig, axes = plt.subplots(rows, cols, figsize=(5.5 * cols, 4.5 * rows), squeeze=False, sharey=True)
+    for axis, model in zip(panel_axes(axes, len(models)), models):
         sub = choices[choices["model"] == model].set_index("method_group")
         rates = [float(sub.loc[group, "single_layer_rate"]) * 100 if group in sub.index else 0 for group in groups]
         all_rates = [100 - value for value in rates]
@@ -792,7 +796,8 @@ def main() -> None:
     if not atomic_paired.empty:
         _plot_paired_deltas(
             atomic_paired, atomic_figure_path,
-            model_order=[model for model, _ in sources], height_scale=2 / 3,
+            model_order=[model for model, _ in sources],
+            height_scale=0.75, vertical_pad=0.2,
         )
     pooled_atomic = atomic_summary[atomic_summary["scope"] == "all models"]
     if not pooled_atomic.empty:

@@ -63,6 +63,7 @@ echo "  partition=${SBATCH_PARTITION} gres=${SBATCH_GRES:-(none)} constraint=${S
 echo "  RUNS=${RUNS} DRY_RUN=${DRY_RUN}"
 echo "Command: ${TRAIN_CMD}"
 
+require_mail_user
 exec sbatch \
   --chdir="${USER_DIR}" \
   --job-name="${JOB_NAME}" \
@@ -75,4 +76,5 @@ exec sbatch \
   --mem="${SBATCH_MEM}" \
   --time="${SBATCH_TIME}" \
   --export=ALL \
+  "${MAIL_ARGS[@]}" \
   "${SLURM_DIR}/analysis.sbatch"

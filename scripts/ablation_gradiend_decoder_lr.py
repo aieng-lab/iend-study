@@ -51,7 +51,7 @@ Examples
 
   # full arms incl. a 100x explicit ratio (causal is always computed)
   export TRAIN_CMD='python scripts/ablation_gradiend_decoder_lr.py --decoder-lrs 1e-2'
-  bash slurm/submit_train.sh gpumem-24-1x
+  bash slurm/submit_train.sh gpumem-48-1x
 """
 
 from __future__ import annotations

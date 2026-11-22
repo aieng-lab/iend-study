@@ -1,0 +1,34 @@
+# DeepSeek-R1-Distill-Llama-8B (Llama architecture) + Llama Scope R1-Distill residual SAEs
+# (all 32 layers; the 800M-token SlimPajama variant = general text, like the Llama-3.1-8B Llama Scope).
+key: deepseek-r1-distill-llama-8b
+hf_model: deepseek-ai/DeepSeek-R1-Distill-Llama-8B
+sae_model: deepseek-ai/DeepSeek-R1-Distill-Llama-8B
+sae_release: llama_scope_r1_distill
+n_layers: 32
+hf_resid_template: "model.layers.{layer}"
+sae_id_template: "l{layer}r_800m_slimpajama"
+arch: llama
+suite_default: core
+learning_rate: 1.0e-5
+
+training:
+  # UNSCREENED first guesses (the llama-3.1-8b values: same architecture and size), to be settled by
+  # the gender_en LR search in both regimes -- not tuned for this distilled model.
+  # LR search on gender_en (slurm 4504663_6): pair window [1.5e-5, 5e-5] -> 3e-5; one-pole windows [1e-6, 5e-6] / [2e-6, 5e-6]
+  # -> 2e-6. The windows do NOT intersect (10x apart), so the regimes get their own key.
+  learning_rate_gradiend_pair: 3.0e-5
+  learning_rate_gradiend: 2.0e-6
+  max_steps_gradiend: 500
+  eval_steps_gradiend: 25
+  learning_rate_actiend: 1.0e-5
+  max_steps_actiend: 100
+  eval_steps_actiend: 20
+  learning_rate_decoder_actiend: 1.15e-2
+  learning_rate_agiend: 3.0e-3
+  torch_dtype: bfloat16
+  # Same fixed 1% layers-only projection / host-side CGA accumulator as llama-3.1-8b (the full-width
+  # CGA gradient is ~26 GiB for an 8B model).
+  pre_prune:
+    topk: 0.01
+  cga_pre_prune: true
+  cga_accumulate_device: cpu

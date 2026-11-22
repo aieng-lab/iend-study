@@ -1346,3 +1346,89 @@ def test_fit_cga_once_respects_the_configured_row_cap(tmp_path):
         f"fit scanned {n_rows_seen} rows against a configured cap of {cap} "
         "(per balance group) -- cga_max_size was not applied"
     )
+
+
+class TestRowProgressPrinter:
+    """Covers job 4286124 (gemma-3-27b-pt CGA): the row-scoring loop went silent for ~47h of a 48h
+    budget with nothing printed, so the cancellation was undiagnosable. The printer must be
+    time-based (informative whether a row takes ms or minutes), rate-limited (no log flood), and
+    always fire on the final row."""
+
+    def test_fires_on_the_last_row_even_if_the_interval_has_not_elapsed(self, capsys):
+        from cga_eval import _row_progress_printer
+
+        tick = _row_progress_printer(3, where="t", every_seconds=1000.0)
+        tick(0)
+        tick(1)
+        out = capsys.readouterr().out
+        assert out == ""  # not yet due, interval has not elapsed
+        tick(2)  # last row (i == total - 1): must fire regardless of the interval
+        out = capsys.readouterr().out
+        assert "3/3" in out and "ETA" in out
+
+    def test_does_not_flood_the_log_within_the_interval(self, capsys, monkeypatch):
+        import cga_eval
+
+        # construction consumes two (last, start); each tick() reads "now" exactly once.
+        times = iter([0.0, 0.0, 0.5, 0.5, 70.0])
+        monkeypatch.setattr(cga_eval.time, "monotonic", lambda: next(times))
+        tick = cga_eval._row_progress_printer(10, where="t", every_seconds=60.0)
+        tick(0)  # now=0.5: not due yet
+        tick(1)  # now=0.5: not due yet
+        tick(2)  # now=70.0: >= 60s since the last print -> fires
+        out = capsys.readouterr().out
+        assert out.count("\n") == 1  # only the third, 60s+ tick printed
+
+
+class TestProgressWiredIntoTheScoringLoops:
+    def test_score_rows_tolerant_reports_progress_and_a_completion_line(self, capsys, monkeypatch):
+        import cga_eval
+
+        monkeypatch.setattr(cga_eval, "_row_progress_printer", lambda total, **kw: (lambda i: None))
+        mwg = _StubGradientModel(tokenizer=None)
+        cga_eval._score_rows_tolerant(mwg, torch.tensor([1.0, 0.0]), [("t1", "she"), ("t2", "he")], device="cpu")
+        out = capsys.readouterr().out
+        assert "2 rows done in" in out
+
+    def test_score_rows_tolerant_with_components_reports_progress_and_a_completion_line(self, capsys, monkeypatch):
+        import cga_eval
+
+        monkeypatch.setattr(cga_eval, "_row_progress_printer", lambda total, **kw: (lambda i: None))
+        mwg = _StubGradientModel(tokenizer=None)
+        cga_eval._score_rows_tolerant_with_components(
+            mwg, torch.tensor([1.0, 0.0]), {"L0": (0, 1)}, [("t1", "she")], device="cpu"
+        )
+        out = capsys.readouterr().out
+        assert "1 rows done in" in out and "1 components" in out
+
+    def test_an_empty_item_list_prints_nothing_about_timing(self, capsys):
+        import cga_eval
+
+        mwg = _StubGradientModel(tokenizer=None)
+        cga_eval._score_rows_tolerant(mwg, torch.tensor([1.0, 0.0]), [], device="cpu")
+        assert "rows done in" not in capsys.readouterr().out
+
+
+def test_one_token_row_scores_zero_without_a_forward():
+    """Gemma adds BOS, so a target that is the sentence's first word ("[MASK] Beauty is ...") gives a
+    1-token row; nothing is predicted there and Gemma-3's multimodal loss crashes on it (4328884_10)."""
+    import torch
+
+    from cga_eval import _score_one_row, _score_one_row_with_components
+
+    class _Model:
+        is_decoder_only_model = False
+
+        def create_inputs(self, text, label):
+            return {"input_ids": torch.tensor([[2]]), "attention_mask": torch.tensor([[1]])}
+
+        def forward(self, *a, **k):
+            raise AssertionError("a 1-token row must not reach the model")
+
+    direction = torch.ones(4)
+    agg, comps = _score_one_row_with_components(
+        _Model(), direction, {"L0": (0, 2), "L1": (2, 4)}, "[MASK] Beauty is a 2015 album", "Asian",
+        device="cpu",
+    )
+    assert agg == 0.0 and comps == {"L0": 0.0, "L1": 0.0}
+    assert _score_one_row(_Model(), direction, "[MASK] Beauty is a 2015 album", "Asian", device="cpu") == 0.0

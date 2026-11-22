@@ -98,7 +98,7 @@ def _ledger_owner(record: Mapping[str, Any]) -> Optional[str]:
     backend = str(record.get("backend") or "").strip().lower()
     if not backend:
         return None
-    for family in ("gradiend", "actiend", "agiend", "caga", "cga", "caa", "sae"):
+    for family in ("gradiend", "actiend", "agiend", "caga", "cga", "caa", "reft_r1", "sae"):
         if backend == family or backend.startswith(f"{family}_"):
             return family
     return None
@@ -156,12 +156,18 @@ def _infer_phase(name: str) -> str:
     n = str(name).lower()
     if n.startswith("train:") or n == "train":
         return "train"
-    if n.startswith("sae_select") or n.startswith("caa_fit") or "feature_select" in n:
+    if (
+        n.startswith("sae_select")
+        or n.startswith("caa_fit")
+        or n.startswith("reft_fit")
+        or "feature_select" in n
+    ):
         return "feature_select"
     if (
         n.startswith("encoder_eval")
         or n.startswith("sae_encode")
         or n.startswith("caa_encode")
+        or n.startswith("reft_encode")
         or n.startswith("encode")
     ):
         return "encode"

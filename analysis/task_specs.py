@@ -28,6 +28,7 @@ _FAMILIES = (
     "cga",
     "caga",
     "agiend",
+    "reft_r1",
 )
 _Spec = Dict[str, Any]
 _SpecKey = Tuple[str, str]
@@ -97,7 +98,7 @@ def _sae_tags_from_suite(suite_cfg: Mapping[str, Any]) -> Optional[Set[str]]:
 # it is an opt-in ablation arm, so an absent ``methods.cga`` key means off, not
 # on (``core`` never lists it) -- defaulting it on would put empty CGA columns
 # into every core task's tables.
-_OPT_IN_FAMILIES = ("actiend_ridge", "cga", "caga", "agiend")
+_OPT_IN_FAMILIES = ("actiend_ridge", "cga", "caga", "agiend", "reft_r1")
 
 
 def _enabled_from_yaml(task_cfg: Mapping[str, Any], suite_cfg: Mapping[str, Any]) -> Set[str]:
@@ -259,8 +260,10 @@ def group_is_applicable(group: str, spec: Mapping[str, Any], *, metric: str = ""
             return tags is None or "kstar" in tags
         return True
 
-    if backend == "caa":
-        if enabled and "caa" not in enabled:
+    if backend in ("caa", "reft_r1"):
+        if enabled and backend not in enabled:
+            return False
+        if backend == "reft_r1" and rest != "one_pole":
             return False
         if rest == "two_pole":
             return bool(spec.get("pair", True))

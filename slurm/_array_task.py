@@ -94,6 +94,9 @@ def main() -> int:
         cmd.append("--no-rerun-orphans")
     if _enabled(os.environ.get("TUNE_LR")) or _enabled(job.get("tune_lr")):
         cmd.append("--tune-lr")
+    tune_lr_resolution = os.environ.get("TUNE_LR_RESOLUTION") or job.get("tune_lr_resolution")
+    if tune_lr_resolution:
+        cmd.extend(["--tune-lr-resolution", str(tune_lr_resolution).strip()])
     lr_gradiend = os.environ.get("LR_GRADIEND") or job.get("lr_gradiend")
     if lr_gradiend:
         cmd.extend(["--lr-gradiend", str(lr_gradiend)])
@@ -134,6 +137,14 @@ def main() -> int:
         cmd.extend(["--train-cache-mode", str(train_cache_mode)])
     if os.environ.get("SKIP_CAUSAL") == "1":
         cmd.append("--skip-causal")
+    reft_set = os.environ.get("REFT_SET") or job.get("reft_set")
+    if reft_set:
+        for item in str(reft_set).replace(",", " ").split():
+            if item.strip():
+                cmd.extend(["--reft-set", item.strip()])
+    reft_micro_batch = os.environ.get("REFT_MICRO_BATCH") or job.get("reft_micro_batch")
+    if reft_micro_batch:
+        cmd.extend(["--reft-micro-batch", str(reft_micro_batch).strip()])
     if os.environ.get("SKIP_LOCALIZATION") == "1":
         cmd.append("--skip-localization")
     if _enabled(os.environ.get("SKIP_REPORTS", "1")):

@@ -2,11 +2,25 @@
   "paper_models": [
     {"model": "pythia-70m-deduped", "subdir": "suite_full2"},
     {"model": "gpt2-small", "subdir": "suite_full2"},
-    {"model": "llama-3.1-8b", "subdir": ""}
+    {"model": "gemma-3-1b-pt", "subdir": ""},
+    {"model": "qwen3.5-2b-base", "subdir": ""},
+    {"model": "gemma-2-2b", "subdir": ""},
+    {"model": "gemma-3-4b-pt", "subdir": ""},
+    {"model": "mistral-7b", "subdir": ""},
+    {"model": "llama-3.1-8b", "subdir": ""},
+    {"model": "deepseek-r1-distill-llama-8b", "subdir": ""},
+    {"model": "qwen3.5-9b-base", "subdir": ""}
   ],
   "ablation_candidate_models": [
     {"model": "pythia-70m-deduped", "subdir": "suite_full2"},
     {"model": "gpt2-small", "subdir": "suite_full2"},
-    {"model": "llama-3.1-8b", "subdir": ""}
+    {"model": "gemma-3-1b-pt", "subdir": ""},
+    {"model": "qwen3.5-2b-base", "subdir": ""},
+    {"model": "gemma-2-2b", "subdir": ""},
+    {"model": "gemma-3-4b-pt", "subdir": ""},
+    {"model": "mistral-7b", "subdir": ""},
+    {"model": "llama-3.1-8b", "subdir": ""},
+    {"model": "deepseek-r1-distill-llama-8b", "subdir": ""},
+    {"model": "qwen3.5-9b-base", "subdir": ""}
   ]
 }

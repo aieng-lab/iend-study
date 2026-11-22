@@ -737,7 +737,7 @@ def write_heatmap(
         values = pivot.to_numpy(dtype=float) * 100
         observed = subset.assign(_record=1).pivot_table(
             index="method_group", columns="task", values="_record", aggfunc="max"
-        ).reindex(index=methods, columns=tasks).notna().to_numpy()
+        ).reindex(index=methods, columns=tasks).notna().to_numpy(dtype=bool)
         finite = values[np.isfinite(values)]
         vmax = max(1.0, float(finite.max())) if finite.size else 1.0
         # Intervention is signed.  Its scale must expose negative effects

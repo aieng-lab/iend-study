@@ -85,4 +85,4 @@ export TRAIN_CMD="python run_study.py --model ${MODEL} --task ${TASK} ${EXTRA[*]
 _M="${MODEL##*/}"
 export JOB_NAME="${JOB_NAME:-s-${_M:0:3}-${TASK}}"
 
-exec bash "${SCRIPT_DIR}/submit_train.sh" "${SLURM_PROFILE:-gpumem-24-1x}"
+exec bash "${SCRIPT_DIR}/submit_train.sh" "${SLURM_PROFILE:-gpumem-48-1x}"

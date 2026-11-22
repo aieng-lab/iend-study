@@ -47,6 +47,7 @@ from analysis.plot_style import (  # noqa: E402
     scatter_style,
     strip_figure_titles,
 )
+from analysis.complete_case import select_complete_case  # noqa: E402
 from analysis.task_specs import group_is_applicable, spec_for_task  # noqa: E402
 
 
@@ -228,7 +229,7 @@ def _color_keys(methods: Sequence[str]) -> Dict[str, str]:
 
 
 def _construction(method: str) -> str:
-    if method in SHARED_SAE_METHODS:
+    if method in SHARED_SAE_METHODS or method.partition(":")[0].startswith("sae"):
         return "one_pole"
     return "one_pole" if method.endswith(":one_pole") else "pairwise"
 
@@ -473,9 +474,13 @@ def pooled_cell_means(table_csvs: Sequence[Tuple[str, Path]]) -> pd.DataFrame:
     long = []
     for model, csv_path in table_csvs:
         for metric, column in (("detection", "detection_score"), ("intervention", "intervention_score")):
-            matrix = pd.read_csv(
-                Path(csv_path).with_name(f"summary_matrix_{metric}_{model}.csv"), index_col=0
-            )
+            matrix_path = Path(csv_path).with_name(f"summary_matrix_{metric}_{model}.csv")
+            if not matrix_path.is_file():
+                # No cell of this metric exists for the model (e.g. no v2 causal rerun yet under the default
+                # LMS view): its cells are MISSING, they do not stop the pooled figure.
+                print(f"headline_scatter: no {metric} matrix for {model} ({matrix_path.name}); skipped", flush=True)
+                continue
+            matrix = pd.read_csv(matrix_path, index_col=0)
             summary_labels = ("Mean", "Median")
             matrix = matrix.drop(index=[i for i in matrix.index if str(i) in summary_labels])
             matrix = matrix.drop(columns=[c for c in matrix.columns if str(c) in summary_labels])
@@ -483,6 +488,8 @@ def pooled_cell_means(table_csvs: Sequence[Tuple[str, Path]]) -> pd.DataFrame:
             cells.columns = ["task", "method_group", "value"]
             cells = cells.dropna(subset=["value"])
             long.append(cells.assign(model=model, metric=column))
+    if not long:
+        raise RuntimeError("headline_scatter: no summary matrix found for any model")
     cells = pd.concat(long, ignore_index=True)
     stats = cells.groupby(["method_group", "metric"])["value"].agg(["mean", "count"]).unstack("metric")
     out = pd.DataFrame({
@@ -498,6 +505,49 @@ def pooled_cell_means(table_csvs: Sequence[Tuple[str, Path]]) -> pd.DataFrame:
     return out.dropna(subset=["detection_score", "intervention_score"]).reset_index(drop=True)
 
 
+def extra_method_means(
+    table_csvs: Sequence[Tuple[str, Path]], groups: Sequence[str]
+) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]:
+    """Det./Int. of methods that are not columns of the Summary table (e.g. ``sae_pre:k1``).
+
+    Same pooling as :func:`pooled_cell_means`: restricted to the tasks of the model's
+    Summary matrix, taken from the canonical ``summary_merged_<model>.csv``, pooled over
+    all (model, task) cells; the per-model means feed the by-model grid.  Returns
+    ``(pooled, {model: per_model})`` with the pooled/per-model column layout of the
+    regular points.
+    """
+    long = []
+    for model, csv_path in table_csvs:
+        csv_path = Path(csv_path)
+        merged = csv_path.with_name(f"summary_merged_{model}.csv")
+        matrix = csv_path.with_name(f"summary_matrix_detection_{model}.csv")
+        if not (merged.is_file() and matrix.is_file()):
+            print(f"headline_scatter: no merged/matrix CSV for {model}; extra methods skipped", flush=True)
+            continue
+        tasks = {str(t) for t in pd.read_csv(matrix, index_col=0).index} - {"Mean", "Median"}
+        frame = pd.read_csv(merged)
+        frame = frame[frame["method_group"].isin(set(groups)) & frame["task"].isin(tasks)]
+        frame = frame.assign(model=model)
+        long.append(frame[["model", "task", "method_group", "detection_score", "intervention_score"]])
+    if not long:
+        raise RuntimeError(f"headline_scatter: no rows found for extra methods {list(groups)}")
+    cells = pd.concat(long, ignore_index=True)
+    for column in ("detection_score", "intervention_score"):
+        cells[column] = pd.to_numeric(cells[column], errors="coerce")
+    aggregate = {
+        "detection_score": ("detection_score", "mean"),
+        "intervention_score": ("intervention_score", "mean"),
+        "n_detection_cells": ("detection_score", "count"),
+        "n_intervention_cells": ("intervention_score", "count"),
+    }
+    pooled = cells.groupby("method_group", as_index=False).agg(**aggregate)
+    pooled["n_models"] = pooled["method_group"].map(cells.groupby("method_group")["model"].nunique())
+    pooled["construction"] = pooled["method_group"].map(_construction)
+    per_model = cells.groupby(["model", "method_group"], as_index=False).agg(**aggregate)
+    per_model["construction"] = per_model["method_group"].map(_construction)
+    return pooled, {m: f.drop(columns="model") for m, f in per_model.groupby("model")}
+
+
 def _shared_by_model_path(by_model_path: Path) -> Path:
     return by_model_path.with_name(f"{by_model_path.stem}_shared{by_model_path.suffix}")
 
@@ -509,7 +559,7 @@ def _save_by_model_figures(
     connect: str = "estimator",
     include_construction: bool = True,
 ) -> List[Path]:
-    """Write the 1xN by-model grid twice: per-panel axes, then shared x/y axes.
+    """Write the by-model grid twice (shape from ``panel_grid.model_grid``): per-panel axes, then shared x/y axes.
 
     The ``_shared`` variant fixes one Detection range and one Intervention
     range across all base models (limits are set before drawing so label
@@ -518,10 +568,13 @@ def _save_by_model_figures(
     """
     import matplotlib.pyplot as plt
 
+    from analysis.panel_grid import model_grid, panel_axes
+
+    rows, cols = model_grid(len(panels))
     written: List[Path] = []
     for shared in (False, True):
         figure, axes = plt.subplots(
-            1, len(panels), figsize=(4.6 * len(panels), 4.4), squeeze=False,
+            rows, cols, figsize=(4.6 * cols, 4.4 * rows), squeeze=False,
             sharex=shared, sharey=shared,
         )
         if shared:
@@ -532,14 +585,14 @@ def _save_by_model_figures(
                 pad_y = 0.05 * ((max(ys) - min(ys)) or 1.0)
                 axes[0][0].set_xlim(min(xs) - pad_x, max(xs) + pad_x)
                 axes[0][0].set_ylim(min(ys) - pad_y, max(ys) + pad_y)
-        for index, (axis, (model, records)) in enumerate(zip(axes[0], panels)):
+        for index, (axis, (model, records)) in enumerate(zip(panel_axes(axes, len(panels)), panels)):
             _draw_panel(
                 axis, list(records), include_construction=include_construction,
                 connect=connect, annotation_fontsize=11.5,
                 tick_labelsize=16, axis_labelsize=18, y_tick_decimals=2,
             )
             axis.set_title(MODEL_LATEX.get(str(model), str(model)), fontsize=19)
-            if shared and index:
+            if shared and index % cols:
                 axis.set_ylabel("")
         figure.tight_layout()
         _add_dimension_legends(figure, where="top", fontsize=15, title_fontsize=15)
@@ -556,6 +609,7 @@ def write_headline_scatter(
     *,
     connect: str = "estimator",
     write_by_model: bool = True,
+    extra_methods: Sequence[str] = (),
 ) -> List[Path]:
     """The paper's main scatters, from the Summary table of ``summary_tables.pdf``.
 
@@ -568,6 +622,10 @@ def write_headline_scatter(
     import matplotlib.pyplot as plt
 
     mean = pooled_cell_means(table_csvs)
+    extra_per_model: Dict[str, pd.DataFrame] = {}
+    if extra_methods:
+        extra_pooled, extra_per_model = extra_method_means(table_csvs, extra_methods)
+        mean = pd.concat([mean, extra_pooled], ignore_index=True)
     # The pooled figures are paper-facing; give their labels substantially more
     # room than the dense by-model diagnostic grid.
     figure, axis = plt.subplots(figsize=(14.4, 5.4))
@@ -590,6 +648,8 @@ def write_headline_scatter(
     for model, csv_path in table_csvs:
         frame = pd.read_csv(csv_path).dropna(subset=["detection_score", "intervention_score"])
         frame["construction"] = frame["method_group"].map(_construction)
+        if model in extra_per_model:
+            frame = pd.concat([frame, extra_per_model[model]], ignore_index=True)
         panels.append((model, frame))
     panels.sort(key=lambda item: MODEL_PARAMS.get(str(item[0]), float("inf")))
     by_model_path = path.with_name(f"{path.stem}_by_model{path.suffix}")
@@ -717,6 +777,7 @@ def write_scatter_plots(
     *,
     sources: Sequence[Tuple[str, str]],
     name_suffix: str = "",
+    include_model_balanced: bool = True,
 ) -> Sequence[Path]:
     import matplotlib.pyplot as plt
 
@@ -768,7 +829,7 @@ def write_scatter_plots(
                 path, include_construction=scope == "non_one_side_tasks",
             ))
 
-        if not aggregate.empty:
+        if include_model_balanced and not aggregate.empty:
             figure, axis = plt.subplots(figsize=(10.8, 6.4))
             draw(
                 axis, aggregate.to_dict(orient="records"),
@@ -802,8 +863,104 @@ def write_scatter_plots(
         per_model_path = out_dir / f"headline_scatter_{scope}_by_model{name_suffix}.csv"
         aggregate_path = out_dir / f"headline_scatter_{scope}_model_balanced{name_suffix}.csv"
         per_model.to_csv(per_model_path, index=False, float_format="%.8f")
-        aggregate.to_csv(aggregate_path, index=False, float_format="%.8f")
-        written.extend([per_model_path, aggregate_path])
+        written.append(per_model_path)
+        if include_model_balanced:
+            aggregate.to_csv(aggregate_path, index=False, float_format="%.8f")
+            written.append(aggregate_path)
+    return written
+
+
+def complete_case_rows(
+    rows: pd.DataFrame,
+    sources: Sequence[Tuple[str, str]],
+    *,
+    min_methods: int = 4,
+    min_tasks: int = 3,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """Restrict ``rows`` to complete-case blocks chosen automatically PER MODEL and task scope.
+
+    Per scope (pairwise-capable / one-sided tasks) and model, the block of (methods, tasks) with the
+    most cells in which EVERY shown method has a complete Detection+Intervention row on EVERY shown
+    task is selected exactly (``analysis.complete_case``). Returns the filtered rows and a manifest
+    with the choice, the dropped methods and each model's tradeoff curve.
+    """
+    kept: List[pd.DataFrame] = []
+    manifest: Dict[str, object] = {"min_methods": min_methods, "min_tasks": min_tasks, "scopes": {}}
+    models_all = [m for m, _sub in sources if not rows[rows["model"].eq(m)].empty]
+    for scope, (tasks, constructions) in TASK_SCOPES.items():
+        scoped = rows[rows["task"].isin(tasks)].copy()
+        scoped["construction"] = scoped["method_group"].map(_construction)
+        scoped = scoped[scoped["construction"].isin(constructions)]
+        methods = sorted(scoped["method_group"].unique())
+        entry: Dict[str, object] = {"candidate_methods": methods, "candidate_tasks": list(tasks)}
+        manifest["scopes"][scope] = entry
+        if scoped.empty:
+            entry["selection"] = None
+            continue
+        present = set(zip(scoped["model"], scoped["task"], scoped["method_group"]))
+        blocks = []
+        frontiers: Dict[str, object] = {}
+        for model in models_all:
+            sel = select_complete_case(
+                present, models=[model], tasks=list(tasks), methods=methods,
+                min_methods=min_methods, min_tasks=min_tasks, joint=False, collect_frontier=True,
+            )
+            frontiers[model] = [
+                {"n_methods": len(b.methods), "n_tasks": len(b.tasks), "cells": b.score} for b in sel.frontier
+            ]
+            if sel.best:
+                blocks.append(sel.best)
+        entry["frontier_by_model"] = frontiers
+        entry["selection"] = (
+            [{"model": b.models[0], "methods": list(b.methods), "tasks": list(b.tasks), "cells": b.score,
+              "dropped_methods": sorted(set(methods) - set(b.methods))} for b in blocks]
+            if blocks else None
+        )
+        for block in blocks:
+            mask = (
+                scoped["model"].isin(block.models)
+                & scoped["method_group"].isin(block.methods)
+                & scoped["task"].isin(block.tasks)
+            )
+            kept.append(scoped[mask].drop(columns=["construction"]))
+    out = pd.concat(kept, ignore_index=True) if kept else rows.iloc[0:0].copy()
+    return out, manifest
+
+
+def write_complete_case(
+    rows: pd.DataFrame,
+    out_dir: Path,
+    *,
+    sources: Sequence[Tuple[str, str]],
+    name_suffix: str,
+    min_methods: int = 4,
+    min_tasks: int = 3,
+) -> Sequence[Path]:
+    """Write the per-model complete-case scatter family (+ manifest JSON); no pooled figure."""
+    cc_rows, manifest = complete_case_rows(rows, sources, min_methods=min_methods, min_tasks=min_tasks)
+    suffix = f"{name_suffix}_cc"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / f"headline_scatter_complete_case{suffix}.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    written: List[Path] = [manifest_path]
+    for scope, entry in manifest["scopes"].items():
+        for block in entry.get("selection") or []:
+            print(
+                f"complete-case{suffix} [{scope}] {block['model']}: {len(block['methods'])} methods x "
+                f"{len(block['tasks'])} tasks = {block['cells']} cells"
+                + (f"; dropped: {', '.join(block['dropped_methods'])}" if block["dropped_methods"] else "")
+            )
+        if not entry.get("selection"):
+            print(f"complete-case{suffix} [{scope}]: no block with >= {min_methods} methods and >= {min_tasks} tasks")
+    if cc_rows.empty:
+        return written
+    # The main comparison pair (pooled headline + its by-model facets) from the complete-case rows of
+    # BOTH task scopes, each model on its own block; plus the signal-path variant.
+    for stem, connect in (("headline_scatter", "estimator"), ("headline_scatter_signal_mean", "signal")):
+        written.extend(write_headline_scatter_from_rows(
+            cc_rows, out_dir / f"{stem}{suffix}.pdf", sources=sources, connect=connect))
+    written.extend(write_scatter_plots(
+        cc_rows, out_dir, sources=sources, name_suffix=suffix, include_model_balanced=False))
     return written
 
 
@@ -844,6 +1001,33 @@ def main() -> None:
         default="full",
         help="Artifact scope; full preserves the standalone historical scatter matrix.",
     )
+    parser.add_argument(
+        "--complete-case",
+        action="store_true",
+        help="Also write the complete-case family (suffix _cc; quick assessment, not a paper figure): "
+        "for EACH model, the (methods x tasks) block with the most cells in which every shown method "
+        "is complete on every shown task. Per-model figures only, no pooled view.",
+    )
+    parser.add_argument(
+        "--cc-only",
+        action="store_true",
+        help="With --complete-case: write ONLY the complete-case figures (skip the regular headline family).",
+    )
+    parser.add_argument(
+        "--extra-method",
+        action="append",
+        default=[],
+        metavar="METHOD_GROUP",
+        help="Also draw this method group (e.g. sae_pre:k1) in additional headline figures "
+        "named <stem>_with_<group>.pdf; requires --table-csv. The regular figures are unchanged.",
+    )
+    parser.add_argument(
+        "--extras-only",
+        action="store_true",
+        help="With --extra-method: write only the extra-method figures and exit.",
+    )
+    parser.add_argument("--cc-min-methods", type=int, default=4)
+    parser.add_argument("--cc-min-tasks", type=int, default=3)
     args = parser.parse_args()
 
     def model_paths(values, flag):
@@ -877,10 +1061,21 @@ def main() -> None:
             ("headline_scatter", "estimator"),
             ("headline_scatter_signal_mean", "signal"),
         ):
-            for path in write_headline_scatter(
-                table_csvs, args.out / f"{name}{suffix_prefix}.pdf", connect=connect
-            ):
-                print(f"Wrote {path}")
+            if not args.extras_only:
+                for path in write_headline_scatter(
+                    table_csvs, args.out / f"{name}{suffix_prefix}.pdf", connect=connect
+                ):
+                    print(f"Wrote {path}")
+            if args.extra_method:
+                tag = "_".join(g.replace(":", "_") for g in args.extra_method)
+                for path in write_headline_scatter(
+                    table_csvs, args.out / f"{name}_with_{tag}{suffix_prefix}.pdf",
+                    connect=connect, extra_methods=tuple(args.extra_method),
+                ):
+                    print(f"Wrote {path}")
+
+    if args.extras_only:
+        return
 
     if args.csv:
         frames = load_csv_frames(model_paths(args.csv, "--csv"))
@@ -905,9 +1100,14 @@ def main() -> None:
             detection_metric=metric,
             tasks=task_scope,
         )
-        written.extend(
-            write_scatter_plots(rows, args.out, sources=sources, name_suffix=suffix)
-        )
+        if not (args.complete_case and args.cc_only):
+            written.extend(
+                write_scatter_plots(rows, args.out, sources=sources, name_suffix=suffix)
+            )
+        if args.complete_case:
+            written.extend(write_complete_case(
+                rows, args.out, sources=sources, name_suffix=suffix,
+                min_methods=args.cc_min_methods, min_tasks=args.cc_min_tasks))
 
     # Representation-scope sensitivity figure.  This is deliberately not the
     # existing ``*_full`` family (which means every canonical *method* arm).
@@ -942,7 +1142,7 @@ def main() -> None:
         )
         # The primary estimand gets the same unscoped pooled and by-model
         # pair as the ordinary headline.
-        if metric == "detection_score" and not all_layer_rows.empty:
+        if metric == "detection_score" and not all_layer_rows.empty and not (args.complete_case and args.cc_only):
             written.extend(
                 write_headline_scatter_from_rows(
                     all_layer_rows,
@@ -950,11 +1150,16 @@ def main() -> None:
                     sources=sources,
                 )
             )
-        written.extend(
-            write_scatter_plots(
-                all_layer_rows, args.out, sources=sources, name_suffix=suffix
+        if not (args.complete_case and args.cc_only):
+            written.extend(
+                write_scatter_plots(
+                    all_layer_rows, args.out, sources=sources, name_suffix=suffix
+                )
             )
-        )
+        if args.complete_case:
+            written.extend(write_complete_case(
+                all_layer_rows, args.out, sources=sources, name_suffix=suffix,
+                min_methods=args.cc_min_methods, min_tasks=args.cc_min_tasks))
     for path in written:
         print(f"Wrote {path}")
 

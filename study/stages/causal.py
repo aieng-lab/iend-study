@@ -8,7 +8,16 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 from causal_eval import DECODER_EVAL_MAX_SIZE, headline_metrics, persist_causal_summary
 from results_schema import _has_encoder_metrics, method_result
 from study.config import StudyConfig
-from study.results_merge import causal_raw_entry_ok
+from study.lms_protocol import installed_lms_protocol_version
+from study.results_merge import (
+    LMS_PROTOCOL_KEY,
+    _cli_family_for,
+    method_family,
+    LMS_ROW_METRIC,
+    archive_row_causal,
+    causal_entry_lms_version,
+    causal_raw_entry_ok,
+)
 from study.tasks import TaskBundle, claim_classes_for_study, encode_target_classes, labeled_df_for_eval
 
 
@@ -158,6 +167,20 @@ def reusable_strengthen_entries(
     return reusable
 
 
+def entries_for_lms_protocol(
+    entries: Dict[str, Dict[str, Any]], lms_version: int
+) -> "tuple[Dict[str, Dict[str, Any]], Set[str]]":
+    """Split stored causal entries into (reusable under ``lms_version``, ids of another protocol)."""
+    keep: Dict[str, Dict[str, Any]] = {}
+    other: Set[str] = set()
+    for mid, entry in (entries or {}).items():
+        if causal_entry_lms_version(entry) == int(lms_version):
+            keep[mid] = entry
+        else:
+            other.add(str(mid))
+    return keep, other
+
+
 def stamp_progress_entry(entry: Dict[str, Any], progress: Dict[str, Any]) -> Dict[str, Any]:
     """Copy a ``progress-*.json`` entry and stamp it with its file's protocol versions.
 
@@ -172,6 +195,7 @@ def stamp_progress_entry(entry: Dict[str, Any], progress: Dict[str, Any]) -> Dic
         "direction_polarity_protocol_version",
         "cga_causal_grid_protocol_version",
         "agiend_causal_grid_protocol_version",
+        LMS_PROTOCOL_KEY,
     ):
         if key not in meta and progress.get(key) is not None:
             meta[key] = progress[key]
@@ -392,8 +416,18 @@ def _attach_causal_to_rows(
             for key in ("ablation", "pair", "vector_key")
             if causal_meta.get(key) is not None
         }
+        entry_meta = getattr(cres, "meta", None) if hasattr(cres, "meta") else (
+            cres.get("meta") if isinstance(cres, dict) else None
+        )
+        entry_lms = causal_entry_lms_version(
+            {"meta": entry_meta or causal_meta}
+        )
+        provenance_metrics[LMS_ROW_METRIC] = entry_lms
 
         row = existing.get(mid)
+        if row is not None:
+            # Snapshot a causal block of another LMS protocol before it is overwritten.
+            archive_row_causal(row, row, new_version=entry_lms)
         if row is None:
             row = method_result(
                 method=mid,
@@ -605,6 +639,7 @@ def run_causal_stage(
     train_raw_tensors_by_class: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
     sae_raw: Dict[str, Any] | None = None,
     caa_raw: Dict[str, Any] | None = None,
+    reft_raw: Dict[str, Any] | None = None,
     enabled: Optional[Set[str]] = None,
     previous: Optional[Dict[str, Any]] = None,
     skip_existing: bool = False,
@@ -618,7 +653,7 @@ def run_causal_stage(
 
     enabled_set = expand_cga_backends(
         enabled if enabled is not None
-        else {"gradiend", "actiend", "sae", "caa", "cga", "caga", "causal"}
+        else {"gradiend", "actiend", "sae", "caa", "cga", "caga", "reft_r1", "causal"}
     )
     # Pass every reloaded trainer through. run_study_causal filters intervention
     # loops by --methods; SAE/CAA still need a live HF model when METHODS=sae.
@@ -642,6 +677,7 @@ def run_causal_stage(
     causal_tensors = sorted(k for k in train_tensors if str(k) in enabled_set)
     sae_payload = (sae_raw or {}) if "sae" in enabled_set else {}
     caa_payload = (caa_raw or {}) if "caa" in enabled_set else {}
+    reft_payload = (reft_raw or {}) if "reft_r1" in enabled_set else {}
 
     # Expand one-pole CF rows when alternative_* is present; target_classes =
     # labels actually on the eval frame (do not invent missing CF poles).
@@ -671,6 +707,24 @@ def run_causal_stage(
     # yet the stored intervention grid is known to be stale.
     prev_causal = {} if force_causal else (((previous or {}).get("raw") or {}).get("causal") or {})
     prev_by = {} if force_causal else previous_causal_entries(previous)
+    # Stored sweeps selected under a different LMS protocol are never reused: the
+    # method is re-evaluated and the old entry is archived by the results merge.
+    lms_version = installed_lms_protocol_version()
+    prev_by, other_lms = entries_for_lms_protocol(prev_by, lms_version)
+    # Only families enabled in this run are re-evaluated; the others keep their stored
+    # (other-protocol) entries untouched in raw.causal.
+    rerun_lms = sorted(
+        mid for mid in other_lms
+        if _cli_family_for(method_family(mid)) in enabled_set
+    )
+    if other_lms:
+        print(
+            f"causal: {len(other_lms)} stored sweeps use another LMS protocol than the "
+            f"installed package (lms_v{lms_version}); re-evaluating the {len(rerun_lms)} of "
+            "them in this run's method families (superseded results are archived), leaving "
+            f"the other {len(other_lms) - len(rerun_lms)} untouched",
+            flush=True,
+        )
     progress_by: Dict[str, Any] = {}
     progress_dir = cfg.output_dir / "causal"
     progress_paths = list(progress_dir.glob("progress*.json")) if skip_existing and not force_causal else []
@@ -683,7 +737,10 @@ def run_causal_stage(
     for progress_path in progress_paths:
         try:
             progress = json.loads(progress_path.read_text(encoding="utf-8"))
-            if progress.get("protocol_version") == CAUSAL_PROTOCOL_VERSION:
+            if (
+                progress.get("protocol_version") == CAUSAL_PROTOCOL_VERSION
+                and int(progress.get(LMS_PROTOCOL_KEY) or 1) == lms_version
+            ):
                 progress_polarity_valid = (
                     int(progress.get("direction_polarity_protocol_version") or 1)
                     >= DIRECTION_POLARITY_PROTOCOL_VERSION
@@ -741,7 +798,9 @@ def run_causal_stage(
     reuse_strengthen_by_method = (
         {}
         if causal_only
-        else reusable_strengthen_entries(prev_causal, skip_existing=skip_existing)
+        else entries_for_lms_protocol(
+            reusable_strengthen_entries(prev_causal, skip_existing=skip_existing), lms_version
+        )[0]
     )
     invalidated_ridge_ids: Set[str] = set()
     invalidated_direction_ids: Set[str] = set()
@@ -885,6 +944,7 @@ def run_causal_stage(
         reuse_strengthen_by_method=reuse_strengthen_by_method or None,
         polarity_repair_by_method=polarity_repair_by_method or None,
     )
+    causal_kwargs["lms_protocol_version"] = lms_version
 
     try:
         print(
@@ -897,6 +957,7 @@ def run_causal_stage(
             f"{ {b: sorted(m) for b, m in (tensors_by_class or {}).items()} }; "
             f"sae={'yes' if sae_payload and not sae_payload.get('error') else 'no'}; "
             f"caa={'yes' if caa_payload.get('vectors') else 'no'}; "
+            f"reft_r1={'yes' if reft_payload.get('vectors') else 'no'}; "
             f"classes={list(classes)})",
             flush=True,
         )
@@ -909,6 +970,7 @@ def run_causal_stage(
             train_raw_none_by_class=none_by_class,
             train_raw_tensors_by_class=tensors_by_class,
             caa_raw=caa_payload,
+            reft_raw=reft_payload,
             fail_fast=fail_fast,
             **causal_kwargs,
         )
@@ -943,6 +1005,12 @@ def run_causal_stage(
     # Persist provenance on each newly evaluated bundle, not only on the
     # task-level causal block. Method-isolated result merges may retain rows
     # from other families, so analysis must not trust a global marker.
+    for mid, entry in serial_by.items():
+        if not isinstance(entry, dict):
+            continue
+        entry_meta = dict(entry.get("meta") or {})
+        entry_meta.setdefault(LMS_PROTOCOL_KEY, lms_version)
+        entry["meta"] = entry_meta
     for mid, entry in serial_by.items():
         if not _uses_direction_polarity_protocol(str(mid)):
             continue
@@ -1029,6 +1097,7 @@ def run_causal_stage(
         "direction_polarity_protocol_version": DIRECTION_POLARITY_PROTOCOL_VERSION,
         "cga_causal_grid_protocol_version": CGA_CAUSAL_GRID_PROTOCOL_VERSION,
         "agiend_causal_grid_protocol_version": AGIEND_CAUSAL_GRID_PROTOCOL_VERSION,
+        LMS_PROTOCOL_KEY: lms_version,
         "strengthen_reuse_source_protocol": (
             str(prev_causal.get("protocol_version"))
             if actually_reused_strengthen

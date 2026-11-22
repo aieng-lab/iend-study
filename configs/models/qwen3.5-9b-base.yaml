@@ -28,7 +28,9 @@ training:
   # AGIEND (500 steps, shared decoder LR): LR sweep job 4228333 on gender_en:M --
   # 3e-5 never converged (minAUC 0.62), 3e-4 converged (minAUC 1.0, corr 0.99 by
   # step 500). 10x below the small-model default (3e-3, defaults.yaml).
-  learning_rate_agiend: 3.0e-4
+  # LR search on gender_en (slurm 4346689_0, 2026-10-08): 3e-4 was frozen (4/56 artifacts converged);
+  # 3e-3 converges for pair and both one-pole artifacts (window 3e-3..5e-3).
+  learning_rate_agiend: 3.0e-3
   # float32 weights alone are ~~36GB for this 9B model, before gradients,
   # activations or optimizer state. The study defaulted to float32 everywhere
   # until 2026-08-28 simply because nothing ever forwarded a dtype; small models

@@ -1,0 +1,33 @@
+# Mistral-7B-v0.1 + the three residual SAEs of JoshEngels/Mistral-7B-Residual-Stream-SAEs
+# (SAELens release mistral-7b-res-wg): hook_resid_pre of blocks 8, 16 and 24 ONLY.
+# resid_pre of block L is the residual stream entering block L = the output of block L-1, so the
+# hooked HF module of site layer L is model.layers.{L-1} and the SAE id is blocks.{L}.hook_resid_pre.
+# sae_layers lists the HF layer index L-1; {next_layer} in sae_id_template is that index + 1.
+key: mistral-7b
+hf_model: mistralai/Mistral-7B-v0.1
+sae_model: mistralai/Mistral-7B-v0.1
+sae_release: mistral-7b-res-wg
+n_layers: 32
+sae_layers: [7, 15, 23]
+hf_resid_template: "model.layers.{layer}"
+sae_id_template: "blocks.{next_layer}.hook_resid_pre"
+arch: mistral
+suite_default: core
+learning_rate: 1.0e-5
+
+training:
+  # UNSCREENED first guesses (the llama-3.1-8b values: Llama-style 7-8B), to be settled by the
+  # gender_en LR search in both regimes -- not tuned for this model.
+  learning_rate_gradiend: 2.0e-6
+  max_steps_gradiend: 500
+  eval_steps_gradiend: 25
+  learning_rate_actiend: 1.0e-5
+  max_steps_actiend: 100
+  eval_steps_actiend: 20
+  learning_rate_decoder_actiend: 1.15e-2
+  learning_rate_agiend: 3.0e-3
+  torch_dtype: bfloat16
+  pre_prune:
+    topk: 0.01
+  cga_pre_prune: true
+  cga_accumulate_device: cpu

@@ -283,7 +283,7 @@ def caga_fit_and_specs(
     )
 
 
-def caga_direction_from_model(model: Any) -> np.ndarray:
+def caga_direction_from_model(model: Any, *, require_installed: bool = True) -> np.ndarray:
     """Read the CAGA ``dL/dh`` direction persisted in the latent_dim=1 decoder.
 
     ``_fit_caga_once`` installs the fitted direction into the decoder via
@@ -293,22 +293,40 @@ def caga_direction_from_model(model: Any) -> np.ndarray:
     dependence on train data being available at causal time (mirroring how the
     weight-rewrite backends read their decoder). The standalone runner does not use
     this; it fits and steers in one pass.
+
+    ``require_installed`` (default) checks the ``install_cga_direction`` contract
+    (unit norm, zero bias). Pass ``False`` only to read a LEARNED decoder (AGIEND).
     """
     gm = getattr(model, "gradiend", None)
     if gm is None:
         raise ValueError("model has no gradiend model to read a CAGA direction from")
-    weight = gm.decoder[0].linear.weight.detach().reshape(-1)
-    return np.asarray(weight.float().cpu().numpy(), dtype=np.float64)
+    linear = gm.decoder[0].linear
+    weight = linear.weight.detach().reshape(-1)
+    direction = np.asarray(weight.float().cpu().numpy(), dtype=np.float64)
+    # ``install_cga_direction`` writes a unit-norm direction and zeroes the bias.
+    # A freshly constructed (never loaded) decoder fails both, so reading it would
+    # silently steer along a random direction (a deferred checkpoint that was not
+    # loaded before causal). Fail fast instead.
+    norm = float(np.linalg.norm(direction))
+    bias = getattr(linear, "bias", None)
+    bias_norm = 0.0 if bias is None else float(bias.detach().float().norm().item())
+    if require_installed and (abs(norm - 1.0) > 1e-2 or bias_norm > 1e-6):
+        raise ValueError(
+            "CAGA decoder does not hold an installed direction "
+            f"(weight norm {norm:.4f}, bias norm {bias_norm:.4g}); "
+            "was the checkpoint loaded (load_deferred_trainer_for_causal)?"
+        )
+    return direction
 
 
-def caga_specs_from_model(model: Any):
+def caga_specs_from_model(model: Any, *, require_installed: bool = True):
     """Per-site steering specs from a caga checkpoint's installed decoder direction.
 
     Pipeline counterpart to ``caga_fit_and_specs`` that does NOT re-fit: reads the
     persisted direction (``caga_direction_from_model``) and splits it per residual
     site (``_resolve_signal_sites`` + ``caga_causal_specs``).
     """
-    direction = caga_direction_from_model(model)
+    direction = caga_direction_from_model(model, require_installed=require_installed)
     sites = _resolve_signal_sites(model)
     if not sites:
         raise ValueError(

@@ -9,7 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="${CONFIG_FILE:-${SCRIPT_DIR}/gradiend_sae.env.sh}"
+export CONFIG_FILE="${CONFIG_FILE:-${SCRIPT_DIR}/gradiend_sae.env.sh}"
 
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "Config file not found: ${CONFIG_FILE}" >&2
@@ -20,7 +20,7 @@ fi
 source "${CONFIG_FILE}"
 : "${SLURM_DIR:=${SCRIPT_DIR}}"
 
-PROFILE="${SLURM_PROFILE:-gpumem-24-1x}"
+PROFILE="${SLURM_PROFILE:-gpumem-48-1x}"
 if [[ $# -gt 0 && "${1}" != --* ]]; then
   PROFILE="$1"
   shift
@@ -91,7 +91,21 @@ if [[ -z "${TRAIN_CMD:-}" ]]; then
   echo "Set TRAIN_CMD before submitting." >&2
   exit 1
 fi
+if [[ -n "${REFT_SET:-}" && "${TRAIN_CMD}" == *"run_study.py"* && "${TRAIN_CMD}" != *"--reft-set"* ]]; then
+  for item in ${REFT_SET//,/ }; do
+    TRAIN_CMD+=" --reft-set ${item}"
+  done
+fi
+if [[ -n "${REFT_MICRO_BATCH:-}" && "${TRAIN_CMD}" == *"run_study.py"* && "${TRAIN_CMD}" != *"--reft-micro-batch"* ]]; then
+  TRAIN_CMD+=" --reft-micro-batch ${REFT_MICRO_BATCH}"
+fi
 
+EXCLUDE_ARGS=()
+if [[ -n "${SLURM_EXCLUDE_NODES:-}" && "${#GRES_ARGS[@]}" -gt 0 ]]; then
+  EXCLUDE_ARGS+=(--exclude="${SLURM_EXCLUDE_NODES}")
+fi
+
+require_mail_user
 exec sbatch \
   --chdir="${CHDIR}" \
   --job-name="${JOB_NAME:-s-study}" \
@@ -100,10 +114,12 @@ exec sbatch \
   --partition="${SBATCH_PARTITION}" \
   "${GRES_ARGS[@]}" \
   "${CONSTRAINT_ARGS[@]}" \
+  "${EXCLUDE_ARGS[@]}" \
   "${NICE_ARGS[@]}" \
   --cpus-per-task="${SBATCH_CPUS}" \
   --mem="${SBATCH_MEM}" \
   --time="${SBATCH_TIME}" \
   --export=ALL \
+  "${MAIL_ARGS[@]}" \
   "$@" \
   "${SBATCH_SCRIPT}"

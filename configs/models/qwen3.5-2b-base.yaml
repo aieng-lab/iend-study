@@ -1,0 +1,64 @@
+# Qwen3.5-2B-Base + Qwen-Scope TopK resid SAE (W32K, L0=50).
+# Requires sae-lens >= 6.43 (Qwen Scope loader).
+#
+# Added as the LRZ-friendly Qwen datapoint: LRZ AI Systems currently only
+# grants this project A100 (80 GiB) access, not H100/H200, and the 9B config's
+# GRADIEND/AGIEND methods were sized for FAITH's 141 GiB tier specifically
+# because of causal-eval memory spikes above their ~63-70 GiB isolated peak
+# (see configs/slurm_profiles.yaml). At 2B params this model needs nowhere
+# near that headroom, so every method family (including GRADIEND/AGIEND)
+# should comfortably fit an 80 GiB A100 -- unmeasured on real hardware yet,
+# treat as an estimate until a real run confirms it.
+key: qwen3.5-2b-base
+hf_model: Qwen/Qwen3.5-2B-Base
+sae_model: Qwen/Qwen3.5-2B-Base
+sae_release: qwen-scope-3.5-2b-base-w32k-l50
+sae_hf_repo: Qwen/SAE-Res-Qwen3.5-2B-Base-W32K-L0_50
+n_layers: 24
+hf_resid_template: "model.layers.{layer}"
+sae_id_template: "layer{layer}"
+arch: qwen3_5
+suite_default: core
+learning_rate: 1.0e-5
+
+training:
+  # Starting point = qwen3.5-9b-base's ALREADY-CONVERGED LRs (array 4051489,
+  # 2026-09-02/03), not the shared study defaults. Checked first whether
+  # gemma-3-4b-pt (same param-count ballpark, different family) had been
+  # independently tuned/verified as a same-scale template -- it has not: its
+  # own config carries zero LR overrides (silently inherits the generic
+  # defaults), and the only real run data for it is one narrow ACTIEND
+  # by-tensor LR ablation on gender_en, not a GRADIEND/ACTIEND/AGIEND
+  # convergence check. So it was never a validated prior either. Same
+  # architecture family + tokenizer (qwen3_5) is a better basis for LR
+  # transfer than matching raw parameter count against an unverified
+  # different-family config. Still UNVERIFIED for 2B specifically -- run and
+  # check convergence (min_auc_n_o / correlation per the package's own
+  # criteria) before trusting these numbers past a first smoke run.
+  learning_rate_gradiend: 1.0e-6
+  max_steps_gradiend: 500
+  eval_steps_gradiend: 25
+  learning_rate_actiend: 1.0e-5
+  max_steps_actiend: 100
+  eval_steps_actiend: 20
+  learning_rate_decoder_actiend: 1.15e-2
+  # AGIEND LR screen on gender_en pair F-M (2026-09-19, 500 steps): 1e-3 ->
+  # correlation 0.966 (stable); 3e-3 (the gpt2/pythia default) oscillates
+  # 0.79-0.89; 1e-2 collapses (correlation 0.0). One-pole cells still to confirm.
+  learning_rate_agiend: 1.0e-3
+  torch_dtype: bfloat16
+  # Matches the layers-only pre_prune topk=0.01 pattern already used for
+  # gemma-3-4b-pt and qwen3.5-9b-base to keep GRADIEND's encoder/decoder
+  # small. Not verified as necessary at this size (2B's layers-only gradient
+  # scope is well under the 9B's ~6.9B dims that motivated 0.01 there) --
+  # kept for headroom/consistency with the sibling Qwen config rather than
+  # because it's known to be required.
+  pre_prune:
+    topk: 0.01
+  # CGA memory-defensive settings carried over from qwen3.5-9b-base too (see
+  # that config's comment on why full-width CGA OOMs on a 9B backbone) --
+  # proportionally 2B's full-width gradient is much smaller, so these are
+  # likely over-cautious here, but harmless; revisit once a real run shows
+  # headroom to spare.
+  cga_pre_prune: true
+  cga_accumulate_device: cpu

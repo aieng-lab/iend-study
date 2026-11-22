@@ -60,6 +60,61 @@ def prior_caa_val_readouts(
     return out
 
 
+def trainer_for_stage(cfg: StudyConfig, train_raw_none: Dict[str, Dict[str, Any]]):
+    """Trainer whose backbone a direction-fitting stage (CAA, ReFT-r1) runs on.
+
+    Uses the first live trainer; without one (no train stage) falls back to the HF
+    backbone stub, exactly as SAE does.  Raises if neither is available.
+    """
+    any_raw = next(iter(train_raw_none.values()), None)
+    trainer = (any_raw or {}).get("trainer") if any_raw else None
+    if trainer is None:
+        from study.stages.sae import _hf_trainer_stub
+
+        trainer = _hf_trainer_stub(cfg)
+    return trainer
+
+
+def readout_method_rows(
+    method_metrics: Mapping[str, Mapping[str, Any]],
+    cfg: StudyConfig,
+    *,
+    backend: str,
+) -> List[Dict[str, Any]]:
+    """One result row per class-vs-neutral readout (shared CAA / ReFT-r1 row format)."""
+    rows: List[Dict[str, Any]] = []
+    for mid, rd in (method_metrics or {}).items():
+        rows.append(
+            method_result(
+                method=str(mid),
+                model=cfg.model_key,
+                task=cfg.task_id,
+                status="error" if rd.get("error") else "ok",
+                error=rd.get("error"),
+                metrics={
+                    **fair_metric_fields(rd),
+                    "backend": backend,
+                    "readout_kind": "class_vs_neutral",
+                    "target_class": rd.get("target_class"),
+                    "act_policy": rd.get("act_policy"),
+                    "component_part": rd.get("component_part"),
+                    "score": rd.get("score") or "cosine",
+                    "ablation": rd.get("ablation"),
+                    "pair": rd.get("pair"),
+                    "vector_key": rd.get("vector_key"),
+                    "mean_target": rd.get("mean_target"),
+                    "mean_neutral": rd.get("mean_neutral"),
+                    "mean_other": rd.get("mean_other"),
+                    "n_neutral": rd.get("n_neutral"),
+                    "n_neutral_texts": rd.get("n_neutral_texts"),
+                    "neutral_unit": rd.get("neutral_unit"),
+                },
+                extras={"readout_metrics": rd},
+            )
+        )
+    return rows
+
+
 def run_caa_stage(
     cfg: StudyConfig,
     bundle: TaskBundle,
@@ -70,22 +125,17 @@ def run_caa_stage(
     fail_fast: bool = False,
     previous_caa: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    any_raw = next(iter(train_raw_none.values()), None)
-    trainer = (any_raw or {}).get("trainer") if any_raw else None
-    if trainer is None:
+    try:
         # Fall back to HF backbone (same as SAE) so CAA encode works without train.
-        try:
-            from study.stages.sae import _hf_trainer_stub
-
-            trainer = _hf_trainer_stub(cfg)
-        except Exception as exc:
-            if fail_fast:
-                raise
-            return {
-                "methods": [],
-                "raw": {"error": f"no trainer for CAA: {exc}"},
-                "errors": [f"caa: no trainer: {exc}"],
-            }
+        trainer = trainer_for_stage(cfg, train_raw_none)
+    except Exception as exc:
+        if fail_fast:
+            raise
+        return {
+            "methods": [],
+            "raw": {"error": f"no trainer for CAA: {exc}"},
+            "errors": [f"caa: no trainer: {exc}"],
+        }
 
     model = trainer.get_model().base_model
     tokenizer = trainer.tokenizer
@@ -188,35 +238,7 @@ def run_caa_stage(
         )
         raw["_model"] = model
         raw["_tokenizer"] = tokenizer
-        for mid, rd in (raw.get("method_metrics") or {}).items():
-            method_rows.append(
-                method_result(
-                    method=str(mid),
-                    model=cfg.model_key,
-                    task=cfg.task_id,
-                    status="error" if rd.get("error") else "ok",
-                    error=rd.get("error"),
-                    metrics={
-                        **fair_metric_fields(rd),
-                        "backend": "caa",
-                        "readout_kind": "class_vs_neutral",
-                        "target_class": rd.get("target_class"),
-                        "act_policy": rd.get("act_policy"),
-                        "component_part": rd.get("component_part"),
-                        "score": rd.get("score") or "cosine",
-                        "ablation": rd.get("ablation"),
-                        "pair": rd.get("pair"),
-                        "vector_key": rd.get("vector_key"),
-                        "mean_target": rd.get("mean_target"),
-                        "mean_neutral": rd.get("mean_neutral"),
-                        "mean_other": rd.get("mean_other"),
-                        "n_neutral": rd.get("n_neutral"),
-                        "n_neutral_texts": rd.get("n_neutral_texts"),
-                        "neutral_unit": rd.get("neutral_unit"),
-                    },
-                    extras={"readout_metrics": rd},
-                )
-            )
+        method_rows.extend(readout_method_rows(raw.get("method_metrics") or {}, cfg, backend="caa"))
     except Exception as exc:
         if fail_fast:
             raise

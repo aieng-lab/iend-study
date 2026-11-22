@@ -16,8 +16,9 @@ reference:
 Untargeted reference: **SAE** (pretrained SAELens dictionaries, features selected post hoc).
 
 Every method is evaluated on **15 tasks** (semantic, grammatical, factual,
-language-ID, algorithmic) for **3 models** (GPT-2 small, Pythia-70M-deduped,
-Llama-3.1-8B), on two axes: **Detection** (does the feature score
+language-ID, algorithmic) for **10 models** (Pythia-70M-deduped, GPT-2 small,
+Gemma-3-1B, Qwen3.5-2B, Gemma-2-2B, Gemma-3-4B, Mistral-7B, Llama-3.1-8B,
+DeepSeek-R1-Distill-Llama-8B, Qwen3.5-9B; keys in `configs/report_model_sets.json`), on two axes: **Detection** (does the feature score
 separate held-out examples?) and **Intervention** (does steering with the
 feature shift the model's next-token behavior under a preservation constraint?).
 
@@ -25,6 +26,12 @@ This repository is the *study* code (task definitions, CAA/CGA/CAGA/SAE
 implementations, evaluation protocol, analysis). It depends on an extended
 fork of the `gradiend` package, which
 provides the signal extraction and the IEND trainers (GRADIEND/ACTIEND/AGIEND).
+
+Additional baselines (appendix), all reusing the CAA/IEND evaluation path:
+- linear probe (supervised, logistic regression): `probe_eval.py`, `scripts/run_probe_baseline.py`, `scripts/run_all_probes_causal.py`
+- ReFT-r1 (rank-1 representation finetuning): `reft_eval.py`, `study/stages/reft.py`
+- IG / IxG attribution (AxBench baselines and attribution directions): `ig_ixg_eval.py`, `scripts/ig_ixg_run.py`
+- supervised IEND (supervised encoder/decoder): `scripts/supervised_iend_run.py`
 
 ## Repository layout
 
@@ -37,7 +44,7 @@ study/                  pipeline: config, train/SAE/CAA/causal stages, result me
 caa_eval.py cga_eval.py caga_eval.py sae_eval.py   the contrastive-mean and SAE methods
 causal_eval.py causal_study.py                     LMS-gated intervention protocol
 results_schema.py  suitability.py  ...             method ids, metrics, bookkeeping
-configs/                models/ (4 paper models + others), tasks/ (15 paper tasks), suites/
+configs/                models/ (10 paper models + others), tasks/ (15 paper tasks + variants), suites/
 data/                   generated/downloaded task CSVs (not tracked, see Datasets)
 scripts/                data generation, sync, QA/repair helpers, LR/ablation dev scripts
 slurm/                  Slurm launchers (study_array.sh is the entry point)
@@ -61,7 +68,7 @@ Tested with Python 3.10/3.11 (cluster) and 3.13 (local), PyTorch >= 2.0.
 git clone <this repository> gradiend-sae
 # 1) the extended gradiend fork (editable) -- NOT the PyPI release
 git clone <extended gradiend fork> gradiend && pip install -e ./gradiend
-# 2) the study requirements (gradiend>=0.2.1 is then already satisfied)
+# 2) the study requirements (gradiend>=0.3.0 is then already satisfied)
 cd gradiend-sae && pip install -r requirements.txt
 ```
 
@@ -72,15 +79,15 @@ reference), `scikit-learn`, `autorank` (Bayesian method comparison),
 
 Additional prerequisites:
 
-- **Hugging Face access.** `meta-llama/Llama-3.1-8B` is
-  gated: accept its license and run `huggingface-cli login`. Models, SAEs
+- **Hugging Face access.** Gated models (e.g. `meta-llama/Llama-3.1-8B`, Gemma)
+  need an accepted license and `huggingface-cli login`. Models, SAEs
   (`gpt2-small-resid-post-v5-32k`, `pythia-70m-deduped-res-sm`,
   `llama_scope_lxr_32x`) and the task
   datasets are downloaded on first use into the standard HF cache.
 - **LaTeX** (`latexmk` or `pdflatex`) is only needed to compile the summary-table
   PDFs; the `.tex`/`.csv` sources and all figures are written without it.
 - **Hardware.** GPT-2 small / Pythia-70M: one 24 GB GPU.
-  Llama-3.1-8B: 80-141 GB for the parameter-gradient methods (bfloat16, see
+  8B models (e.g. Llama-3.1-8B): 80-141 GB for the parameter-gradient methods (bfloat16, see
   `configs/models/llama-3.1-8b.yaml`). Per-method Slurm resource tiers are in
   `configs/slurm_profiles.yaml`.
 
@@ -142,7 +149,7 @@ choices are `scripts/ablation_*.py`).
 | Model | Suite | Output tree |
 |---|---|---|
 | `gpt2-small`, `pythia-70m-deduped` | `full_plus` | `runs/<model>/suite_full2/<task>/` |
-| `llama-3.1-8b` | `core` | `runs/<model>/<task>/` |
+| the other 8 paper models (`gemma-3-1b-pt`, `qwen3.5-2b-base`, `gemma-2-2b`, `gemma-3-4b-pt`, `mistral-7b`, `llama-3.1-8b`, `deepseek-r1-distill-llama-8b`, `qwen3.5-9b-base`) | `core` | `runs/<model>/<task>/` |
 
 ### Python (single machine / one cell at a time)
 

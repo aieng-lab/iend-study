@@ -228,6 +228,27 @@ def _layerwise_method_enabled(cfg: StudyConfig, family: str) -> bool:
     return "layers" in {str(item).strip().lower() for item in requested}
 
 
+def regime_learning_rate(
+    cfg: StudyConfig, backend: str, shared: Dict[str, Any], *, is_one_pole: bool
+) -> Optional[float]:
+    """LR for this artifact's regime, or ``None`` when the single per-method LR applies.
+
+    The configs may carry ``learning_rate_{backend}_pair`` / ``learning_rate_{backend}_one_pole``
+    (tuned separately: pair and one-pole windows differ). It only replaces ``shared["learning_rate"]``
+    when that value was the plain config resolution -- a command-line LR keeps winning -- and only
+    when the regime key actually changes it.
+    """
+    be = "actiend" if backend == "actiend_pre" else backend
+    if be not in ("gradiend", "actiend", "agiend"):
+        return None
+    plain = cfg.learning_rate(None, backend=backend)
+    current = shared.get("learning_rate")
+    if current is None or abs(float(current) - plain) > 1e-12 * max(abs(plain), 1e-300):
+        return None  # an explicit override (CLI) is already in ``shared``
+    value = cfg.learning_rate(None, backend=backend, regime="one_pole" if is_one_pole else "pair")
+    return value if abs(value - plain) > 1e-12 * max(abs(plain), 1e-300) else None
+
+
 def one_pole_train_source(shared: Mapping[str, Any], *, is_one_pole: bool) -> Optional[str]:
     """Training ``source`` for an ablation. One-pole is always ``"both"``.
 
@@ -515,6 +536,7 @@ def _build_trainer(
         backend,
         experiment_dir=str(experiment_dir),
         shared=shared_kw,
+        learning_rate=regime_learning_rate(cfg, backend, shared_kw, is_one_pole=is_one_pole),
         split_mode=split_mode,
         one_pole=is_one_pole,
         metadata={
@@ -623,8 +645,21 @@ def tune_lr_enabled(cfg: StudyConfig) -> bool:
     return bool(((getattr(cfg, "raw", None) or {}).get("cli") or {}).get("tune_lr"))
 
 
+def tune_lr_resolution(cfg: StudyConfig) -> str:
+    """``--tune-lr-resolution {coarse,fine}`` (Slurm: ``TUNE_LR_RESOLUTION=``); default ``coarse``.
+
+    ``coarse`` (1/2/5 x 10^k) is cheap but its bracket can close (``no_convergent_lr``) over a window
+    the grid is simply too sparse to see into -- the only way to tell "no LR works" from "the grid
+    missed the window" is to rerun the same search with ``fine`` (1/1.5/2/3/5/7 x 10^k).
+    """
+    value = str(((getattr(cfg, "raw", None) or {}).get("cli") or {}).get("tune_lr_resolution") or "coarse").strip()
+    if value not in ("coarse", "fine"):
+        raise ValueError(f"--tune-lr-resolution must be 'coarse' or 'fine', got {value!r}")
+    return value
+
+
 def _load_completed_lr_search(
-    experiment_dir: Path, *, backend: str, initial_lr: float, probe_steps: int
+    experiment_dir: Path, *, backend: str, initial_lr: float, probe_steps: int, resolution: str = "coarse"
 ) -> Optional[Dict[str, Any]]:
     """A converged ``lr_search.json`` for the same backend, first guess and probe length, else ``None``.
 
@@ -642,6 +677,7 @@ def _load_completed_lr_search(
         and saved.get("best_lr") is not None
         and saved.get("backend") == backend
         and saved.get("probe_steps") == probe_steps
+        and (saved.get("resolution") or "coarse") == resolution
         and saved.get("initial_lr") is not None
         and abs(float(saved["initial_lr"]) - initial_lr) <= 1e-9 * abs(initial_lr)
     ):
@@ -666,6 +702,7 @@ def _tune_lr_for_training(
     *,
     backend: str,
     experiment_dir: Path,
+    cfg: StudyConfig,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Search the learning rate with the package's LR finder; return ``(train_overrides, summary)``.
 
@@ -673,25 +710,55 @@ def _tune_lr_for_training(
     configured budget) are classified and bracketed; a converged probe is confirmed at the full
     ``max_steps`` (skipped when the probe already is the full run). The search trace is written to
     ``<experiment_dir>/lr_search.json`` and summarised in ``done.json``. Fails fast when no learning
-    rate converges: training at an unconverged LR would only produce a row that says so.
+    rate converges, it trains once at the best-scoring probe LR (``fallback_lr``) so the cell is
+    reported as non-convergent rather than missing; it only raises when no probe has a finite score.
     """
     from gradiend.trainer.core.lr_search import NoConvergentLearningRate, tune_learning_rate
 
     full_steps = int(getattr(args, "max_steps", 0) or 0)
     probe_steps = min(LR_PROBE_STEPS, full_steps) if full_steps > 0 else LR_PROBE_STEPS
     initial = float(args.learning_rate)
-    reused = _load_completed_lr_search(experiment_dir, backend=backend, initial_lr=initial, probe_steps=probe_steps)
+    resolution = tune_lr_resolution(cfg)
+    reused = _load_completed_lr_search(
+        experiment_dir, backend=backend, initial_lr=initial, probe_steps=probe_steps, resolution=resolution
+    )
     if reused is not None:
         print(f"  tune-lr {backend}: reusing the finished search in {experiment_dir / 'lr_search.json'} "
               f"(chose {reused['best_lr']:g})", flush=True)
         return {"learning_rate": float(reused["best_lr"])}, {**reused, "reused": True}
     print(
-        f"  tune-lr {backend} {experiment_dir.name}: first guess {initial:g}, probes of {probe_steps} steps",
+        f"  tune-lr {backend} {experiment_dir.name}: first guess {initial:g}, probes of {probe_steps} steps, "
+        f"resolution={resolution}",
         flush=True,
     )
+    # The full training retries seeds up to ``max_seeds`` and keeps a convergent one; a single-seed probe
+    # reports GRADIEND pair as "collapsed" wherever seed 0 drifts to a common pole although a later seed
+    # converges (Qwen-2B/9B pair at 1e-6, Mistral: probes said no LR, the 3-seed runs converged at 0.996).
+    # So a collapsed/degrading probe is repeated with the next seeds, up to ``training.lr_probe_seeds``
+    # (default: the training's ``max_seeds``). Needs a package whose ``tune_learning_rate`` has ``probe_seeds``.
+    import inspect
+
+    probe_seeds = int((cfg.training or {}).get("lr_probe_seeds") or getattr(args, "max_seeds", 1) or 1)
+    search_opts: Dict[str, Any] = {"probe_steps": probe_steps, "resolution": resolution}
+    params = inspect.signature(tune_learning_rate).parameters
+    seed_kw: Dict[str, Any] = {}
+    if "config" in params:  # package >= the LRSearchConfig refactor: every search option lives in the config
+        from gradiend.trainer.core.lr_search import LRSearchConfig
+
+        search_opts["probe_seeds"] = probe_seeds
+        seed_kw["config"] = LRSearchConfig(**search_opts)
+        search_opts = {}
+    elif "probe_seeds" in params:
+        seed_kw["probe_seeds"] = probe_seeds
+    elif probe_seeds > 1:
+        print("  tune-lr: WARNING the installed gradiend package has no probe_seeds; probes use ONE seed, so "
+              "seed-dependent regimes (GRADIEND pair) can be reported as having no convergent LR.", flush=True)
+        probe_seeds = 1
     result = tune_learning_rate(
-        trainer, initial, experiment_dir=str(experiment_dir), probe_steps=probe_steps,
-        metadata={"backend": backend, "probe_steps": probe_steps},
+        trainer, initial, experiment_dir=str(experiment_dir), **search_opts,
+        metadata={"backend": backend, "probe_steps": probe_steps, "resolution": resolution,
+                  "probe_seeds": probe_seeds},
+        **seed_kw,
     )
     summary = {
         "status": result.status,
@@ -700,19 +767,37 @@ def _tune_lr_for_training(
         "window": list(result.window) if result.window else None,
         "bracket": list(result.bracket) if result.bracket else None,
         "probe_steps": probe_steps,
+        "probe_seeds": probe_seeds,
         "probes": [
-            {"lr": p.lr, "state": p.state.value, "steps_run": p.steps_run, "confirmed": p.confirmed}
+            {"lr": p.lr, "state": p.state.value, "steps_run": p.steps_run, "confirmed": p.confirmed,
+             "best_score": p.best_score, "final_score": p.final_score}
             for p in result.probes
         ],
     }
     if result.status != "converged":
-        raise NoConvergentLearningRate(
-            f"LR search for {backend} ({experiment_dir.name}) ended '{result.status}' after "
-            f"{len(result.probes)} probes (first guess {initial:g}); trace: {experiment_dir / 'lr_search.json'}. "
-            "No learning rate converged, so training would only reproduce a non-convergent row; "
-            "look at the signal/targets instead of the learning rate.",
-            result,
+        # Non-convergence is a RESULT, not an error: the cell must still appear in the tables, flagged
+        # as non-convergent, instead of vanishing. Train once at the probe LR that reached the highest
+        # score (ties -> lower LR); the package's own convergence check then stamps the row and
+        # done.json converged=False, and this summary records why that LR was used.
+        scored = [p for p in result.probes if p.best_score is not None and p.state.value != "diverged"]
+        if not scored:
+            raise NoConvergentLearningRate(
+                f"LR search for {backend} ({experiment_dir.name}) ended '{result.status}' after "
+                f"{len(result.probes)} probes and no probe produced a finite score; trace: "
+                f"{experiment_dir / 'lr_search.json'}.",
+                result,
+            )
+        chosen = max(scored, key=lambda p: (p.best_score, -p.lr))
+        summary["best_lr"] = None
+        summary["fallback_lr"] = float(chosen.lr)
+        summary["fallback_rule"] = "highest best_score among non-diverged probes (no convergent LR)"
+        print(
+            f"  tune-lr {backend}: NO convergent LR ({result.status} after {len(result.probes)} probes, "
+            f"trace {experiment_dir / 'lr_search.json'}); training once at {chosen.lr:g} "
+            f"(best probe score {chosen.best_score:.3f}) so the cell is reported as non-convergent",
+            flush=True,
         )
+        return {"learning_rate": float(chosen.lr)}, summary
     print(f"  tune-lr {backend}: chose {result.best_lr:g} (window {summary['window']})", flush=True)
     return {"learning_rate": float(result.best_lr)}, summary
 
@@ -758,7 +843,7 @@ def _train_once(
     if tune_lr_enabled(cfg) and backend in TUNABLE_LR_BACKENDS:
         with cost_timer(f"tune_lr:{backend}:{experiment_dir.name}", phase="train", backend=backend):
             train_overrides, lr_search_summary = _tune_lr_for_training(
-                trainer, args, backend=backend, experiment_dir=experiment_dir
+                trainer, args, backend=backend, experiment_dir=experiment_dir, cfg=cfg
             )
     with cost_timer(f"train:{backend}:{experiment_dir.name}", phase="train", backend=backend):
         # Free guard (reads the per-class spread every evaluation already computes): identical inputs
@@ -846,7 +931,7 @@ def _train_once(
                 # Which decoder-only label token the training items supervised.
                 # Reloads read this back (absent = "legacy"), so an artifact is
                 # never re-interpreted under a newer convention.
-                "label_token_protocol": getattr(args, "label_token_protocol", "legacy"),
+                "label_token_protocol": getattr(args, "label_token_protocol", "no_leading_space"),
                 "one_pole_data_protocol_version": (
                     ONE_POLE_DATA_PROTOCOL_VERSION if is_one_pole else None
                 ),
@@ -1124,7 +1209,7 @@ def _fit_cga_once(
                 # Which decoder-only label token the training items supervised.
                 # Reloads read this back (absent = "legacy"), so an artifact is
                 # never re-interpreted under a newer convention.
-                "label_token_protocol": getattr(args, "label_token_protocol", "legacy"),
+                "label_token_protocol": getattr(args, "label_token_protocol", "no_leading_space"),
                 "one_pole_data_protocol_version": (
                     ONE_POLE_DATA_PROTOCOL_VERSION if is_one_pole else None
                 ),
@@ -1308,7 +1393,7 @@ def _fit_caga_once(
                 # Which decoder-only label token the training items supervised.
                 # Reloads read this back (absent = "legacy"), so an artifact is
                 # never re-interpreted under a newer convention.
-                "label_token_protocol": getattr(args, "label_token_protocol", "legacy"),
+                "label_token_protocol": getattr(args, "label_token_protocol", "no_leading_space"),
                 "one_pole_data_protocol_version": (
                     ONE_POLE_DATA_PROTOCOL_VERSION if is_one_pole else None
                 ),
@@ -2281,7 +2366,9 @@ def _train_artifact_hash(
         "target_classes": [str(c) for c in target_classes],
         "feature_class": feature_class,
         "counterfactual_classes": counterfactual_classes,
-        "learning_rate": shared.get("learning_rate"),
+        "learning_rate": (
+            regime_learning_rate(cfg, backend, shared, is_one_pole=is_one_pole) or shared.get("learning_rate")
+        ),
         "max_steps": shared.get("max_steps"),
         "source": resolved_source,
         "target": shared.get("target"),
@@ -2419,15 +2506,22 @@ def artifact_label_token_protocol(experiment_dir: Path) -> str:
 
     Read from the ``label_token_protocol`` stamp in ``done.json``. An artifact
     without the stamp (everything trained before the protocol existed) or without a
-    readable ``done.json`` is ``"legacy"``: reloading must reproduce how it was
-    trained, never silently adopt a newer default.
+    readable ``done.json`` is ``"no_leading_space"``: reloading must reproduce how it
+    was trained, never silently adopt a newer default. Stamps written under the old
+    names (``canonical`` / ``legacy``) are translated by the package's own
+    ``TrainingArguments.from_dict``, the one place that knows them.
     """
+    from gradiend.trainer.core.arguments import TrainingArguments
+
     try:
         payload = json.loads((Path(experiment_dir) / "done.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "legacy"
+        return "no_leading_space"
     stamp = ((payload or {}).get("extras") or {}).get("label_token_protocol")
-    return stamp if stamp in ("canonical", "legacy") else "legacy"
+    try:
+        return TrainingArguments.from_dict({} if stamp is None else {"label_token_protocol": stamp}).label_token_protocol
+    except ValueError:
+        return "no_leading_space"
 
 
 def _mark_train_artifact_done(
@@ -2671,6 +2765,7 @@ def _build_trainer_for_artifact(
         backend,
         experiment_dir=str(experiment_dir),
         shared=shared_kw,
+        learning_rate=regime_learning_rate(cfg, backend, shared_kw, is_one_pole=is_one_pole),
         split_mode=split_mode,
         one_pole=is_one_pole,
         metadata={

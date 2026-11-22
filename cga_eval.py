@@ -103,6 +103,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -821,7 +822,7 @@ def _decoder_only_training_inputs(
     target_id = training_label_token_id(
         tokenizer,
         label,
-        getattr(model_with_gradiend, "label_token_protocol", "legacy"),
+        getattr(model_with_gradiend, "label_token_protocol", "no_leading_space"),
     )
     labels = torch.full_like(input_ids, -100)
     if attention_mask.sum() > 0:
@@ -883,7 +884,7 @@ def _score_one_row(
     # ``input_ids`` reach the model, where ``input_ids.view(-1, 0)`` raises an
     # uncaught RuntimeError that ``_score_rows_tolerant`` cannot swallow.
     _ids = item.get("input_ids") if isinstance(item, Mapping) else None
-    if _ids is not None and torch.is_tensor(_ids) and _ids.shape[-1] == 0:
+    if _ids is not None and torch.is_tensor(_ids) and _ids.shape[-1] < 2:  # <2 tokens: nothing predicted (see _score_one_row_with_components)
         del item
         return 0.0
     item = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in item.items()}
@@ -913,7 +914,11 @@ def _score_one_row_with_components(
     if item is None:
         item = model_with_gradiend.create_inputs(str(text), str(label))
     ids = item.get("input_ids") if isinstance(item, Mapping) else None
-    if ids is not None and torch.is_tensor(ids) and ids.shape[-1] == 0:
+    # Fewer than 2 tokens: nothing is predicted under the causal shift (the label of a target that is
+    # the sentence's first word sits on position 0 / BOS), so the gradient is exactly zero. Gemma adds
+    # BOS, making an empty prefix a 1-token row, and its multimodal wrapper's loss then crashes on
+    # ``attention_mask[:, -0:]`` (race/religion "[MASK] Beauty is ..." rows, slurm 4328884_10).
+    if ids is not None and torch.is_tensor(ids) and ids.shape[-1] < 2:
         return 0.0, {str(part): 0.0 for part in component_slices}
     item = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in item.items()}
     many_api = getattr(model_with_gradiend, "forward_gradient_cosines", None)
@@ -1106,6 +1111,34 @@ def _streaming_gradient_cosines(
     }
 
 
+def _row_progress_printer(total: int, *, where: str, every_seconds: float = 60.0):
+    """A closure that prints ``N/total`` for a slow, per-row loop at most once every ``every_seconds``.
+
+    Used by the CGA/CAGA per-row gradient-scoring loops below: each row is a fresh full-model
+    forward+backward with no batching, and at large scale (e.g. a 27B model sharded across several
+    GPUs) that loop can legitimately run for hours with nothing else to show it is still making
+    progress. Time-based, not count-based, so it stays informative whether a row takes milliseconds
+    or minutes, without flooding the log either way.
+    """
+    state = {"last": time.monotonic(), "start": time.monotonic()}
+
+    def _tick(i: int) -> None:
+        now = time.monotonic()
+        if now - state["last"] < every_seconds and i + 1 < total:
+            return
+        state["last"] = now
+        elapsed = now - state["start"]
+        rate = (i + 1) / elapsed if elapsed > 0 else 0.0
+        eta = (total - (i + 1)) / rate if rate > 0 else float("nan")
+        print(
+            f"  {where}: {i + 1}/{total} rows ({elapsed:.0f}s elapsed, {rate:.3f} rows/s, "
+            f"ETA {eta:.0f}s)",
+            flush=True,
+        )
+
+    return _tick
+
+
 def _score_rows_tolerant(
     model_with_gradiend: Any,
     direction: torch.Tensor,
@@ -1136,6 +1169,8 @@ def _score_rows_tolerant(
     scores: List[float] = []
     kept = np.zeros(len(items), dtype=bool)
     n_skipped = 0
+    progress = _row_progress_printer(len(items), where="cga eval (plain)")
+    start = time.monotonic()
     for i, (text, label) in enumerate(items):
         try:
             scores.append(_score_one_row(model_with_gradiend, direction, text, label, device=device))
@@ -1145,6 +1180,9 @@ def _score_rows_tolerant(
                 n_skipped += 1
                 continue
             raise
+        progress(i)
+    if len(items):
+        print(f"  cga eval (plain): {len(items)} rows done in {time.monotonic() - start:.1f}s", flush=True)
     if n_skipped:
         print(
             f"  cga eval: dropped {n_skipped}/{len(items)} rows whose label "
@@ -1162,7 +1200,16 @@ def _score_rows_tolerant_with_components(
     *,
     device: Any,
 ) -> Tuple["np.ndarray", "np.ndarray", Dict[str, "np.ndarray"]]:
-    """Multi-readout counterpart to :func:`_score_rows_tolerant`."""
+    """Multi-readout counterpart to :func:`_score_rows_tolerant`.
+
+    Each row needs a fresh gradient through the full model (CGA has no encoder module to batch through --
+    see this module's docstring), so this loop is the part of a CGA/CAGA run that scales with eval-set
+    size x model size with no visibility at all once it starts (confirmed live: job 4286124 on
+    gemma-3-27b-pt went silent here for the ~47 hours remaining of its 48h budget after a 49-minute
+    direction fit, and was cancelled on the time limit with nothing printed in between). Reporting
+    progress here does not make it faster, but turns "silent for two days" into "N/T rows, Xs/row" so a
+    48h-limit cancellation is diagnosable instead of a total unknown.
+    """
     import numpy as np
 
     scores: List[float] = []
@@ -1171,6 +1218,8 @@ def _score_rows_tolerant_with_components(
     }
     kept = np.zeros(len(items), dtype=bool)
     n_skipped = 0
+    progress = _row_progress_printer(len(items), where=f"cga eval ({len(component_slices)} components)")
+    start = time.monotonic()
     for i, (text, label) in enumerate(items):
         try:
             score, parts = _score_one_row_with_components(
@@ -1190,6 +1239,13 @@ def _score_rows_tolerant_with_components(
                 n_skipped += 1
                 continue
             raise
+        progress(i)
+    if len(items):
+        print(
+            f"  cga eval ({len(component_slices)} components): {len(items)} rows done in "
+            f"{time.monotonic() - start:.1f}s",
+            flush=True,
+        )
     if n_skipped:
         print(
             f"  cga eval: dropped {n_skipped}/{len(items)} rows whose label "

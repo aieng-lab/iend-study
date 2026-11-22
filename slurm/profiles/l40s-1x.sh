@@ -1,4 +1,4 @@
-# Optional: pin to a single L40S (prefer gpumem-24-1x unless you need this GRES).
+# Optional: pin to a single L40S (prefer gpumem-48-1x unless you need this GRES).
 SBATCH_PARTITION=gpu
 SBATCH_GRES=gpu:l40s:1
 SBATCH_CPUS=4

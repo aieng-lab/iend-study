@@ -437,7 +437,7 @@ def _hf_trainer_stub(cfg: StudyConfig):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from study.config import resolve_torch_dtype
+    from study.config import effective_base_model_device_map, resolve_torch_dtype
 
     name = cfg.hf_model
     print(f"sae: loading HF backbone {name!r} (no trainer checkpoint)", flush=True)
@@ -445,7 +445,7 @@ def _hf_trainer_stub(cfg: StudyConfig):
     dtype_name = (cfg.training or {}).get("torch_dtype")
     if dtype_name is not None:
         model_kwargs["torch_dtype"] = resolve_torch_dtype(dtype_name)
-    device_map = (cfg.training or {}).get("base_model_device_map")
+    device_map = effective_base_model_device_map(cfg.training)
     if device_map not in (None, False, "false"):
         model_kwargs["device_map"] = device_map
     else:
@@ -456,7 +456,14 @@ def _hf_trainer_stub(cfg: StudyConfig):
         # captured. Streaming the shards into a meta-initialized model is
         # numerically identical and halves that peak.
         model_kwargs.setdefault("low_cpu_mem_usage", True)
+    from gradiend.model.utils import dequantize_load_kwargs
+
+    model_kwargs.update(dequantize_load_kwargs(name))
     model = AutoModelForCausalLM.from_pretrained(name, **model_kwargs)
+    # Sharded across GPUs, never offloaded: raise if the job was given too little GPU memory.
+    from gradiend.trainer.text.common.model_base import assert_no_cpu_offload
+
+    assert_no_cpu_offload(model)
     # ``from_pretrained`` defaults to CPU when no device_map is supplied. The
     # direct-backbone SAE/CAA path must mirror the trainer path and explicitly
     # place the model on the available accelerator; otherwise every activation

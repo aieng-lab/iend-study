@@ -72,6 +72,14 @@ fi
 if [[ "${FAIL_FAST:-1}" == "1" ]]; then
   EXTRA+=(--fail-fast)
 fi
+if [[ -n "${REFT_SET:-}" ]]; then
+  for item in ${REFT_SET}; do
+    EXTRA+=(--reft-set "${item}")
+  done
+fi
+if [[ -n "${REFT_MICRO_BATCH:-}" ]]; then
+  EXTRA+=(--reft-micro-batch "${REFT_MICRO_BATCH}")
+fi
 
 for t in "${TASK_LIST[@]}"; do
   t="$(echo "$t" | tr -d '[:space:]')"

@@ -19,7 +19,9 @@ training:
   # 3e-8 (gender_en screen) left race/religion non-convergent, still improving at
   # step 500; 3e-7 and above collapse on gender_en, 1e-7 matched 3e-8 there
   # (corr 0.874 vs 0.88). Screened across all tasks in runs/gemma-2-2b/gradiend_lr1e7.
-  learning_rate_gradiend: 1.0e-7
+  # Post-padding-fix LR search on gender_en (slurm 4346676_0, 2026-10-06): pair converges at NO LR
+  # (best corr 0.20 @1e-7, collapse from 2e-7); one-pole windows F 1e-6..5e-6, M 2e-6..2e-5 -> 2e-6.
+  learning_rate_gradiend: 2.0e-6
   max_steps_gradiend: 500
   # ACTIEND: screened on gender_en (pair corr): 1e-5 -> ~0.0 (no separation),
   # 3e-5 -> 0.95, 1e-4 -> collapsed (encodings pinned at -1).  3e-5 chosen.
@@ -30,7 +32,9 @@ training:
   # (corr 0.965 by step 50).  1e-3 was tried on language/pronoun_person/race: ALL
   # non-convergent.  3e-3 chosen (user).  NOTE: language + pronoun_person rows were
   # produced at 1e-3 (not rerun, by decision); the remaining tasks use 3e-3.
-  learning_rate_agiend: 3.0e-3
+  # Post-padding-fix LR search on gender_en (slurm 4346676_1): pair converges at NO LR (best corr 0.52
+  # @1e-3); one-pole F and M both chose 5e-3 (windows 2e-3..1e-2 / 3e-3..1e-2).
+  learning_rate_agiend: 5.0e-3
   torch_dtype: bfloat16
   # Same layers-only 1% coordinate projection as the other bf16 models.
   pre_prune:

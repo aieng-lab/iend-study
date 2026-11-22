@@ -726,6 +726,9 @@ def regenerate_run_report(run_dir: Path) -> Dict[str, str]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"not a results dict: {path}")
+    from study.lms_view import apply_lms_view
+
+    payload = apply_lms_view(payload)  # REPORT.md / TABLES.txt / metrics.csv follow the global LMS view
     return write_study_report(
         payload,
         run_dir,

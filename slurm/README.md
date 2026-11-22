@@ -79,6 +79,9 @@ first if it fits a backfill window.
 
 - `study_array.sh` and `iend_lr_cross_model.sh --go` default to
   `SBATCH_NICE=1000`, keeping large backlogs below later normal work.
+  Exception: `study_array.sh` profile groups with 2+ GPUs per node
+  (`gpumem-80-4x`, ...) default to `SBATCH_NICE=100`; they already wait for a
+  whole node to free up. An explicit `SBATCH_NICE` applies to every group.
 - Single jobs submitted through `submit_train.sh` stay at normal priority
   unless `SBATCH_NICE` is explicitly set.
 - Use `SBATCH_NICE=0` to submit an array at normal priority, or
@@ -101,13 +104,13 @@ Ordinary users can lower their own jobs with `nice`; `scontrol top` is not
 enabled for users on the cluster. Inspect current priorities with `sprio -u "$USER"`
 and configured weights with `sprio -w`.
 
-Default GPU profile is `gpumem-24-1x`: `--gres=gpu:1` plus `--constraint=gpumem.24gib&nvidiagpu` (any NVIDIA GPU with ≥24 GiB VRAM; no specific GRES type). the cluster VRAM floors (pick the smallest that fits):
+Default GPU profile is `gpumem-48-1x`: `--gres=gpu:1` plus `--constraint=gpumem.48gib&nvidiagpu`. Never use the 24 GiB tier for study jobs: it matches the RTX 3090 nodes. The cluster VRAM floors (pick the smallest that fits):
 
 | Profile | Constraint | Typical nodes |
 |---|---|---|
 | `gpumem-11-1x` | `gpumem.11gib&nvidiagpu` | ≥11 GiB NVIDIA |
 | `gpumem-16-1x` | `gpumem.16gib&nvidiagpu` | ≥16 GiB NVIDIA (excludes Chimaira AMD RX 9060 XT) |
-| `gpumem-24-1x` | `gpumem.24gib&nvidiagpu` | ≥24 GiB (default) |
+| `gpumem-24-1x` | `gpumem.24gib&nvidiagpu` | includes RTX 3090: do not use for study jobs |
 | `gpumem-48-1x` | `gpumem.48gib&nvidiagpu` | L40 / L40S+ |
 | `gpumem-80-1x` | `gpumem.80gib&nvidiagpu` | A100 SXM+ |
 | `gpumem-141-1x` | `gpumem.141gib&nvidiagpu` | H200 SXM |
@@ -118,7 +121,7 @@ Production `*-1x` profiles request **4 CPUs** and **64 G host RAM** (VRAM floo
 
 ```bash
 export TRAIN_CMD='python run_study.py --model pythia-70m-deduped --task ioi --suite core'
-bash slurm/submit_train.sh gpumem-24-1x
+bash slurm/submit_train.sh gpumem-48-1x
 ```
 
 ## Actual usage vs requested

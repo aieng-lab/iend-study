@@ -177,6 +177,14 @@ MODEL_LATEX: Dict[str, str] = {
     "qwen3.5-9b-base": "Qwen-3.5-9B",
     "qwen3.5-2b-base": "Qwen-3.5-2B",
     "gemma-2-2b": "Gemma-2-2B",
+    "gemma-3-270m": "Gemma-3-270M",
+    "gemma-3-1b-pt": "Gemma-3-1B",
+    "gemma-3-4b-pt": "Gemma-3-4B",
+    "gemma-3-27b-pt": "Gemma-3-27B",
+    "mistral-7b": "Mistral-7B",
+    "deepseek-r1-distill-llama-8b": "DeepSeek-R1-8B",
+    "gpt-oss-20b": "GPT-OSS-20B",
+    "qwen3.5-27b": "Qwen-3.5-27B",
 }
 
 # Parameter counts, used to order cross-model figures small -> large.
@@ -186,7 +194,15 @@ MODEL_PARAMS: Dict[str, float] = {
     "llama-3.1-8b": 8.0e9,
     "qwen3.5-9b-base": 9.0e9,
     "qwen3.5-2b-base": 2.0e9,
-    "gemma-2-2b": 2.0e9,
+    "gemma-2-2b": 2.6e9,
+    "gemma-3-270m": 2.7e8,
+    "gemma-3-1b-pt": 1.0e9,
+    "gemma-3-4b-pt": 4.0e9,
+    "gemma-3-27b-pt": 2.7e10,
+    "mistral-7b": 7.2e9,
+    "deepseek-r1-distill-llama-8b": 8.0e9,
+    "gpt-oss-20b": 2.1e10,
+    "qwen3.5-27b": 2.7e10,
 }
 
 TASK_COMMAND_DEFINITIONS: Tuple[str, ...] = (
@@ -234,6 +250,7 @@ PAPER_METHOD_GROUPS: Tuple[str, ...] = (
     # Activation signal, ending with the untargeted SAE reference.
     "caa:two_pole",
     "caa:one_pole",
+    "reft_r1:one_pole",
     "actiend:two_pole",
     "actiend:one_pole",
     "sae:k1",
@@ -315,6 +332,10 @@ METHOD_LATEX: Dict[str, str] = {
     "sae_pre:kstar": r"\MethodSAEPrekStar",
     "caa:two_pole": r"CAA$_{\mathrm{pw}}$",
     "caa:one_pole": r"CAA$_{\mathrm{1s}}$",
+    "reft_r1:one_pole": r"ReFT-r1$_{\mathrm{1s}}$",
+    "probe": r"Probe",
+    "hybriend:two_pole": r"HYBRIEND$_{\mathrm{pw}}$",
+    "hybriend:one_pole": r"HYBRIEND$_{\mathrm{1s}}$",
     "cga:two_pole": r"CGA$_{\mathrm{pw}}$",
     "cga:one_pole": r"CGA$_{\mathrm{1s}}$",
     "cga_tensor_norm:two_pole": r"CGA$_{\mathrm{tn,pw}}$",
@@ -532,6 +553,7 @@ METHOD_SIGNAL: Dict[str, str] = {
     "caga": "activation_gradient",
     "agiend": "activation_gradient",
     "caa": "activation",
+    "reft_r1": "activation",
     "actiend": "activation",
     "actiend_ridge": "activation",
     "actiend_pre": "activation",
@@ -2566,33 +2588,42 @@ def print_task_report(
     summary_tasks: Sequence[str],
     methods: Sequence[str],
 ) -> None:
+    """Console report BY METHOD: for every headline method, which tasks have Detection and
+    Intervention, which have only one, and which are missing (n/a cells -- groups that do not
+    apply to a task -- are excluded from the denominator)."""
+    from analysis.task_specs import group_is_applicable, spec_for_task
+
     print(f"=== Task report [{model}] ===")
-    print(f"Matrix tasks ({len(matrix_tasks)}): {', '.join(matrix_tasks)}")
-    print(f"Summary tasks ({len(summary_tasks)}): {', '.join(summary_tasks)}")
-    print(f"Methods ({len(methods)}): {', '.join(_method_label(m) for m in methods)}")
-    print()
-    for metric in MATRIX_METRICS:
-        if metric not in df.columns:
-            continue
-        active = methods_with_data(
-            df, model=model, tasks=matrix_tasks, methods=methods, metric=metric
-        )
-        covered = 0
-        total = len(matrix_tasks) * len(active)
-        sub = df[
-            (df["model"] == model)
-            & (df["task"].isin(matrix_tasks))
-            & (df["method_group"].isin(active))
-        ]
-        for rec in sub.to_dict(orient="records"):
-            if _is_num(rec.get(metric)):
-                covered += 1
-        dropped = len(methods) - len(active)
-        drop_note = f"  ({dropped} empty cols dropped)" if dropped else ""
+    print(f"Tasks ({len(matrix_tasks)}): {', '.join(matrix_tasks)}")
+    sub = df[df["model"] == model] if "model" in df.columns else df
+    records = {(str(r.get("task")), str(r.get("method_group"))): r for r in sub.to_dict(orient="records")}
+
+    def _flag(rec: Mapping[str, Any], key: str) -> bool:
+        value = rec.get(key)
+        return bool(value) and not (isinstance(value, float) and value != value)
+
+    specs = {task: spec_for_task(task, suite="core", model=model) for task in matrix_tasks}
+    total_done = total_cells = 0
+    print(f"  {'method':24s} {'D+I':>7s} {'D only':>7s} {'I only':>7s} {'missing':>8s}   missing tasks")
+    for group in methods:
+        applicable = [t for t in matrix_tasks if group_is_applicable(group, specs[t])]
+        both, det_only, int_only, missing = [], [], [], []
+        for task in applicable:
+            rec = records.get((task, group))
+            det = rec is not None and _flag(rec, "detection_complete")
+            itv = rec is not None and _flag(rec, "intervention_complete")
+            (both if det and itv else det_only if det else int_only if itv else missing).append(task)
+        total_done += len(both)
+        total_cells += len(applicable)
+        label = re.sub(r"\\(?:mathrm|Method)", "", _method_label(group)).replace("$", "").replace("{", "").replace("}", "")
+        label = {"SAE": "SAE (k=1)"}.get(label, label)
+        shown = ", ".join(missing[:6]) + (f", +{len(missing) - 6}" if len(missing) > 6 else "")
         print(
-            f"  {_metric_label(metric):12}  {covered}/{total} cells"
-            f"  [{len(active)} cols]{drop_note}"
+            f"  {label:24s} {len(both):3d}/{len(applicable):<3d} {len(det_only):7d} {len(int_only):7d}"
+            f" {len(missing):8d}   {shown}"
         )
+    pct = 100.0 * total_done / total_cells if total_cells else 0.0
+    print(f"  {'ALL':24s} {total_done:3d}/{total_cells:<3d} ({pct:.0f}% of applicable cells have Detection and Intervention)")
     print()
 
 
@@ -2729,7 +2760,11 @@ def main() -> None:
             "Ordinary headline tables retain --summary-csv's paper-model set."
         ),
     )
+    from study import lms_view
+
+    lms_view.add_argument(parser)
     args = parser.parse_args()
+    lms_view.apply_args(args)  # global LMS view: all causal scores below come from ONE protocol
 
     if args.write_headline_books:
         args.out.mkdir(parents=True, exist_ok=True)

@@ -60,6 +60,7 @@ echo "  partition=${SBATCH_PARTITION} gres=${SBATCH_GRES:-(none)} constraint=${S
 echo "  APPTAINER_NV=${APPTAINER_NV} MODEL=${MODEL:-(all)} RUNS=${RUNS} appendix_sources=${LAYER_SELECTION_SOURCES:-(none)} appendix_only=${APPENDIX_LAYER_SELECTION_ONLY}"
 echo "Command: ${TRAIN_CMD}"
 
+require_mail_user
 exec sbatch \
   --chdir="${USER_DIR}" \
   --job-name="${JOB_NAME}" \
@@ -72,4 +73,5 @@ exec sbatch \
   --mem="${SBATCH_MEM}" \
   --time="${SBATCH_TIME}" \
   --export=ALL \
+  "${MAIL_ARGS[@]}" \
   "${SLURM_DIR}/analysis.sbatch"

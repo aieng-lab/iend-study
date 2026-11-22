@@ -25,7 +25,7 @@ from analysis.task_specs import (
     spec_for_task,
 )
 from results_schema import fair_metric_fields, _has_encoder_metrics, require_claim_classes, require_target_classes
-from study.method_ids import is_pair_key, normalize_sae_method_id
+from study.method_ids import REFT_BACKENDS, is_pair_key, normalize_sae_method_id
 from study.validation_selection import (
     lock_by_validation_detection,
 )
@@ -122,6 +122,7 @@ METHOD_GROUP_ORDER: Tuple[str, ...] = (
     "sae_pre",
     "caa:two_pole",
     "caa:one_pole",
+    "reft_r1:one_pole",
 )
 
 # SAE readout tails that map to a headline group (backend prefix added below).
@@ -184,6 +185,9 @@ def _pole_from_row(row: Mapping[str, Any]) -> Optional[str]:
             return "pair"
         if len(parts) >= 2:
             return "one_pole"
+    # ReFT-r1 is one-pole only: reft_r1:C (all-layer concat) or reft_r1:C:L3.
+    if parts and parts[0] in REFT_BACKENDS:
+        return "one_pole" if len(parts) in {2, 3} and not is_pair_key(parts[1]) else None
     # Activation-gradient rows encode the pole in the id: {caga,agiend}:A-B:C (pair)
     # vs {caga,agiend}:C (one-pole) -- fallback when no encoding row supplies ``ablation``.
     if parts and parts[0] in {"caga", "agiend"}:
@@ -679,6 +683,18 @@ def _layerwise_mean_candidate(
     return None
 
 
+def _reft_layer_candidate(parts: Sequence[str], *, pole: str) -> Optional[Tuple[str, str]]:
+    """``(class, contrast_key)`` of a ReFT-r1 candidate (all-layer concat or per-layer), else ``None``."""
+    if not parts or parts[0] not in REFT_BACKENDS:
+        return None
+    if pole == "one_pole":
+        if len(parts) == 2 and not is_pair_key(parts[1]):
+            return str(parts[1]), str(parts[1])
+        if len(parts) == 3 and re.fullmatch(r"L\d+", parts[2]):
+            return str(parts[1]), str(parts[1])
+    return None
+
+
 def _is_physical_layer_candidate(method_id: str) -> bool:
     """Whether a CGA/CAGA candidate id denotes one physical transformer layer."""
     parts = _method_parts(method_id)
@@ -1090,6 +1106,8 @@ def _member_target_class(member: Mapping[str, Any]) -> str:
         if len(parts) >= 3:
             return parts[1]
         return ""
+    if backend in REFT_BACKENDS:
+        return parts[1] if len(parts) in {2, 3} else ""
     if backend == "actiend_ridge":
         if len(parts) >= 3 and "-" in parts[1]:
             return parts[2]
@@ -1178,6 +1196,16 @@ def _collect_buckets(
         joined_classes = 0
         for cls in parts_base[1].split("-"):
             cid = f"{parts_base[0]}:{parts_base[1]}:{cls}"
+            if any(
+                row.get("method") == cid
+                and detection_score(row.get("metrics") or {}) is not None
+                for row in deduped.values()
+            ):
+                # An explicit class readout already supplies this member.
+                # Synthesizing another from the pooled pair would duplicate
+                # it and can replace its class metrics with pooled scores.
+                joined_classes += 1
+                continue
             causal_row = raw_by_method.get(cid)
             if causal_row is None:
                 continue
@@ -1220,6 +1248,7 @@ def _collect_buckets(
     layerwise_mean_by_cls: Dict[
         Tuple[str, str, str, str], List[Dict[str, Any]]
     ] = {}
+    reft_by_cls: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
 
     for row in collected_rows:
         row_mid = str(row.get("method") or "")
@@ -1283,6 +1312,20 @@ def _collect_buckets(
                 sae_kstar_by_cls.setdefault((backend, cls), []).append(enriched)
             continue
 
+        if backend in REFT_BACKENDS and pole in POLE_LABELS:
+            identity = _reft_layer_candidate(parts_mid, pole=pole)
+            if identity is None:
+                continue
+            cls, contrast_key = identity
+            if cls not in claim_classes or not _has_encoder_metrics(row.get("metrics") or {}):
+                continue
+            enriched = dict(row)
+            metrics = dict(row.get("metrics") or {})
+            metrics["encoding_E"] = _encoding_e(metrics)
+            enriched["metrics"] = _attach_suitability(results, mid, metrics)
+            reft_by_cls.setdefault((backend, POLE_LABELS[pole], cls, contrast_key), []).append(enriched)
+            continue
+
         if backend == "caa" and pole in POLE_LABELS:
             metrics = dict(row.get("metrics") or {})
             inferred_cls = ""
@@ -1337,6 +1380,28 @@ def _collect_buckets(
         locked = _lock_caa_site(members)
         if locked is not None:
             buckets.setdefault(f"caa:{pole_label}", []).append(locked)
+    for (backend, pole_label, _cls, _contrast_key), members in reft_by_cls.items():
+        if representation_view == "all_layer":
+            members = [
+                m for m in members
+                if not _is_physical_layer_candidate(str(m.get("method") or ""))
+            ]
+        elif representation_view == "best_single_layer":
+            members = [
+                m for m in members
+                if _is_physical_layer_candidate(str(m.get("method") or ""))
+            ]
+        locked = _lock_row_by_validation_detection(members)
+        if locked is not None:
+            buckets.setdefault(f"{backend}:{pole_label}", []).append(locked)
+        all_layer_members = [
+            m for m in members
+            if not _is_physical_layer_candidate(str(m.get("method") or ""))
+        ]
+        if all_layer_members:
+            locked_all = _lock_row_by_validation_detection(all_layer_members)
+            if locked_all is not None:
+                buckets.setdefault("reft_r1_all", []).append(locked_all)
     for (backend, pole_label, _cls, _contrast_key), members in layerwise_mean_by_cls.items():
         # Core's headline is a validation lock over one aggregate candidate and
         # every physical layer.  An old aggregate-only result is a useful raw

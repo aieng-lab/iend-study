@@ -17,6 +17,7 @@ cause -- the reason of each failure is shown so a resubmit that would fail again
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import sys
@@ -24,6 +25,25 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+def _default_log_dir() -> str:
+    """Slurm writes logs to ${USER_DIR}/slurm-logs, a SIBLING of this repo, not
+    ./slurm-logs -- see slurm/gradiend_sae.env.sh. Resolve the same way: honor
+    $SLURM_LOG_DIR / $USER_DIR if set, else derive USER_DIR as this repo's parent
+    (this script lives at <repo>/scripts/failed_jobs.py). Falls back to the bare
+    "slurm-logs" literal only if neither resolved path exists, so a local/non-cluster
+    checkout with its own ./slurm-logs still works."""
+    env_log_dir = os.environ.get("SLURM_LOG_DIR")
+    if env_log_dir:
+        return env_log_dir
+    user_dir = os.environ.get("USER_DIR")
+    repo_root = Path(__file__).resolve().parent.parent
+    base = Path(user_dir) if user_dir else repo_root.parent
+    candidate = base / "slurm-logs"
+    if candidate.is_dir():
+        return str(candidate)
+    return "slurm-logs"
 
 LOG_RE = re.compile(r"slurm-(?P<job>\d+)(?:_(?P<task>\d+))?\.out$")
 RUNNING_RE = re.compile(r"Running: (python run_study\.py .*)$")
@@ -142,15 +162,16 @@ def group_commands(failures: List[Dict[str, object]]) -> "OrderedDict[Tuple, Dic
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--log-dir", default="slurm-logs")
+    ap.add_argument("--log-dir", default=None, help="default: $SLURM_LOG_DIR, else <repo>/../slurm-logs if it exists")
     ap.add_argument("--since-hours", type=float, default=24.0, help="only logs modified in the last N hours (0 = all)")
     ap.add_argument("--job", default=None, help="only this Slurm job id")
     args = ap.parse_args(argv)
 
-    log_dir = Path(args.log_dir)
+    log_dir = Path(args.log_dir if args.log_dir is not None else _default_log_dir())
     if not log_dir.is_dir():
         print(f"no such directory: {log_dir}", file=sys.stderr)
         return 2
+    print(f"(reading logs from {log_dir.resolve()})\n", file=sys.stderr)
     since = time.time() - args.since_hours * 3600 if args.since_hours > 0 else None
     failures = find_failures(log_dir, since=since, job=args.job)
     if not failures:

@@ -58,8 +58,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+import re
 import numpy as np
 import pandas as pd
 import torch
@@ -224,6 +225,53 @@ def caa_encoder_id(
     return method_part_id("caa", class_token, f"{part}_{suffix}")
 
 
+@dataclass(frozen=True)
+class ContrastDef:
+    """One directed contrast: ``target_class`` against ``rival_classes``.
+
+    ``vector_key`` names it (``pair:A-B:A`` / ``one_pole:A``); ``pair`` is the
+    ordered endpoint pair for a two-pole contrast, ``None`` for one-pole.
+    """
+
+    vector_key: str
+    target_class: str
+    rival_classes: Tuple[str, ...]
+    ablation: str
+    pair: Optional[Tuple[str, str]] = None
+
+
+def contrast_definitions(
+    classes: Sequence[str],
+    *,
+    include_pair: bool = True,
+    include_one_pole: bool = True,
+) -> List[ContrastDef]:
+    """The pole regimes shared by every contrast-fitting method (CAA, ReFT-r1, ...).
+
+    Pair mode: both oriented endpoints of every unordered class pair. One-pole
+    mode: each class against all remaining classes.
+    """
+    classes = [str(c) for c in classes]
+    defs: List[ContrastDef] = []
+    if include_pair:
+        for a, b in combinations(classes, 2):
+            a, b = sorted_pair(a, b)
+            defs.append(ContrastDef(f"pair:{pair_key(a, b)}:{a}", a, (b,), "pair", (a, b)))
+            defs.append(ContrastDef(f"pair:{pair_key(a, b)}:{b}", b, (a,), "pair", (a, b)))
+    if include_one_pole:
+        for cls in classes:
+            defs.append(
+                ContrastDef(
+                    f"one_pole:{cls}",
+                    cls,
+                    tuple(c for c in classes if c != cls),
+                    "one_pole",
+                    None,
+                )
+            )
+    return defs
+
+
 def _stack_items(items: List[dict]) -> dict:
     if len(items) == 1:
         out = {k: v.unsqueeze(0) if torch.is_tensor(v) and v.dim() == 1 else v for k, v in items[0].items()}
@@ -323,6 +371,25 @@ def extract_activations_batched(
     return np.concatenate(rows, axis=0) if rows else np.zeros((0, 0), dtype=np.float64)
 
 
+def site_names_for_layers(site_names: Sequence[str], layers: Sequence[int]) -> List[str]:
+    """Extractor site names for ``layers``, in that order.
+
+    A layers-scoped extractor hooks EVERY residual block, but the requested ``layers`` may be a subset
+    (a model whose SAEs cover only some blocks, e.g. mistral-7b / gpt-oss-20b, or the 2-layer smoke cap).
+    Sites are matched by the block index their module name ends in (``layers.7``, ``h.7``,
+    ``language_model.layers.7``), never by position."""
+    by_index: Dict[int, str] = {}
+    for name in site_names:
+        match = re.search(r"(\d+)$", str(name))
+        if match is None:
+            raise ValueError(f"cannot read a block index from extractor site {name!r}")
+        by_index[int(match.group(1))] = name
+    missing = [int(L) for L in layers if int(L) not in by_index]
+    if missing:
+        raise ValueError(f"layers {missing} are not hooked by the extractor (sites: {list(site_names)!r})")
+    return [by_index[int(L)] for L in layers]
+
+
 @torch.no_grad()
 def extract_activations_by_layer_batched(
     extractor: ActivationSignalExtractor,
@@ -340,9 +407,7 @@ def extract_activations_by_layer_batched(
     here instead of replaying the model.
     """
     layer_list = [int(x) for x in layers]
-    names = [name for name, _module in extractor._module_items]
-    if len(names) != len(layer_list):
-        raise ValueError(f"layer/extractor mismatch: {layer_list!r} vs {names!r}")
+    names = site_names_for_layers([name for name, _module in extractor._module_items], layer_list)
     buckets: Dict[int, List[np.ndarray]] = {L: [] for L in layer_list}
     if isinstance(batch_inputs, Mapping) and torch.is_tensor(batch_inputs.get("input_ids")):
         n = int(batch_inputs["input_ids"].shape[0])
@@ -406,9 +471,7 @@ def stream_caa_contrast_vectors(
     to the (N, d) matrix this avoids.
     """
     layer_list = [int(x) for x in layers]
-    names = [name for name, _module in extractor._module_items]
-    if len(names) != len(layer_list):
-        raise ValueError(f"layer/extractor mismatch: {layer_list!r} vs {names!r}")
+    names = site_names_for_layers([name for name, _module in extractor._module_items], layer_list)
     labels_arr = [str(x) for x in labels]
     n = len(labels_arr)
     use_pairs = pair_ids is not None and len(pair_ids) == n
@@ -699,6 +762,7 @@ def fit_caa_vectors(
     include_pair: bool = True,
     include_one_pole: bool = True,
     stream_fit: bool = False,
+    direction_fn: Callable[..., np.ndarray] = None,
 ) -> Dict[str, CaaVectors]:
     """Fit pairwise and/or one-pole mean-diff CAA vectors.
 
@@ -707,6 +771,9 @@ def fit_caa_vectors(
     pooled remainder. This mirrors the IEND/CGA pole regimes.
     """
     label_tokens = dict(label_tokens or {"M": "he", "F": "she"})
+    direction_fn = direction_fn or _paired_mean_diff
+    if direction_fn is not _paired_mean_diff:
+        stream_fit = False
     classes = [str(c) for c in target_classes]
     if len(classes) < 2:
         raise ValueError("CAA requires at least two target classes")
@@ -744,27 +811,18 @@ def fit_caa_vectors(
         batch = _gender_fill_batch(tokenizer, templates, targets, max_length=max_length)
 
         vecs = CaaVectors(policy=pol, layers=layers_t, module_by_layer=dict(module_by_layer))
-        contrast_defs: List[Tuple[str, str, List[str], str, Optional[List[str]]]] = []
-        if include_pair:
-            for a, b in combinations(classes, 2):
-                a, b = sorted_pair(a, b)
-                contrast_defs.extend(
-                    [
-                        (f"pair:{pair_key(a, b)}:{a}", a, [b], "pair", [a, b]),
-                        (f"pair:{pair_key(a, b)}:{b}", b, [a], "pair", [a, b]),
-                    ]
-                )
-        if include_one_pole:
-            for cls in classes:
-                contrast_defs.append(
-                    (
-                        f"one_pole:{cls}",
-                        cls,
-                        [c for c in classes if c != cls],
-                        "one_pole",
-                        None,
-                    )
-                )
+        contrast_defs: List[Tuple[str, str, List[str], str, Optional[List[str]]]] = [
+            (
+                d.vector_key,
+                d.target_class,
+                list(d.rival_classes),
+                d.ablation,
+                None if d.pair is None else list(d.pair),
+            )
+            for d in contrast_definitions(
+                classes, include_pair=include_pair, include_one_pole=include_one_pole
+            )
+        ]
 
         # Large models stream the mean-diff into O(d) accumulators instead of
         # materializing the full (N, d) host matrix -- CAA's direction is a mean,
@@ -807,7 +865,7 @@ def fit_caa_vectors(
                 layer_map: Dict[int, np.ndarray] = {}
                 concat_parts: List[np.ndarray] = []
                 for L in layers_t:
-                    v = _paired_mean_diff(
+                    v = direction_fn(
                         by_layer_acts[L],
                         labels,
                         pair_ids,
@@ -855,16 +913,36 @@ def _extract_gender_layer_acts(
 def _extract_gender_all_layer_acts(
     model, tokenizer, df: pd.DataFrame, *, policy: str, layers: Sequence[int],
     label_tokens: Mapping[str, str], batch_size: int, max_length: int,
+    labeled_batch_fn: Callable[..., dict] = _gender_fill_batch,
 ) -> Dict[int, np.ndarray]:
     templates = df["masked"].astype(str).tolist()
     labels = df["label_class"].astype(str).tolist()
     targets = [label_tokens.get(lab, df["label"].astype(str).iloc[i] if "label" in df.columns else "he")
                for i, lab in enumerate(labels)]
     extractor = _make_extractor(model, tokenizer, policy=policy, scope=SignalScope.layers(*[int(x) for x in layers]))
-    batch = _gender_fill_batch(tokenizer, templates, targets, max_length=max_length)
+    batch = labeled_batch_fn(tokenizer, templates, targets, max_length=max_length)
     return extract_activations_by_layer_batched(
         extractor, batch, layers=layers, batch_size=batch_size, desc=f"caa enc all layers {policy}"
     )
+
+
+def _with_scored_tokens(
+    selector: Callable[[torch.Tensor, Any], torch.Tensor],
+    token_mask_fn: Callable[[torch.Tensor], torch.Tensor],
+) -> Callable[[torch.Tensor, Any], torch.Tensor]:
+    """Wrap a per-token selector so it only sees the tokens ``token_mask_fn`` keeps.
+
+    ``token_mask_fn(attention_mask) -> bool mask`` of the tokens that may be scored (a method's
+    own rule, e.g. ReFT-r1 skips the first real token); the model still runs on the full mask.
+    """
+
+    def wrapped(activation: torch.Tensor, inputs: Any) -> torch.Tensor:
+        mask = inputs.get("attention_mask") if isinstance(inputs, Mapping) else None
+        if not torch.is_tensor(mask):
+            return selector(activation, inputs)
+        return selector(activation, {**inputs, "attention_mask": token_mask_fn(mask).to(mask.dtype)})
+
+    return wrapped
 
 
 def _make_neutral_extractor(
@@ -876,6 +954,7 @@ def _make_neutral_extractor(
     all_layers: bool = False,
     excluded_words: Optional[Sequence[str]] = None,
     scope: Optional[Any] = None,
+    attention_mask_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> ActivationSignalExtractor:
     from neutral_protocol import make_nonpad_nonexcluded_selector
 
@@ -886,6 +965,8 @@ def _make_neutral_extractor(
             excluded_words=excluded_words,
             fallback_selector=nonpad_token_selector,
         )
+        if attention_mask_fn is not None:
+            selector = _with_scored_tokens(selector, attention_mask_fn)
     signal = Signal.activation(token_selector=selector)
     if scope is None:
         if layer is not None:
@@ -934,9 +1015,11 @@ def _extract_neutral_layer_acts(
 def _extract_neutral_all_layer_acts(
     model, tokenizer, texts: Sequence[str], *, policy: str, layers: Sequence[int],
     batch_size: int, max_length: int, excluded_words: Optional[Sequence[str]] = None,
+    attention_mask_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> Dict[int, np.ndarray]:
     extractor = _make_neutral_extractor(
         model, tokenizer, policy=policy, all_layers=True, excluded_words=excluded_words,
+        attention_mask_fn=attention_mask_fn,
     )
     batch = _neutral_batch(tokenizer, texts, max_length=max_length)
     return extract_activations_by_layer_batched(
@@ -962,8 +1045,25 @@ def encode_caa_scores(
     n_bootstrap: int = 100,
     excluded_words: Optional[Sequence[str]] = None,
     prior_val_readouts: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    score_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] = cosine_score,
+    score_name: str = "cosine",
+    backend: str = "caa",
+    id_fn: Optional[Callable[..., str]] = None,
+    aggregates: bool = True,
+    labeled_batch_fn: Callable[..., dict] = _gender_fill_batch,
+    neutral_token_mask_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> Dict[str, Any]:
     """Cosine encoding metrics for one act policy (concat / :all / L*).
+
+    The readout engine is shared with other direction-per-layer methods (ReFT-r1):
+    ``score_fn(acts, direction)`` is the per-site score (default CAA's cosine),
+    ``score_name``/``backend`` label the rows, ``id_fn(cls, policy=, part=, pair=)``
+    names them (default :func:`caa_encoder_id`) and ``aggregates=False`` drops the
+    concat and mean-over-layers candidates (methods with one direction per layer
+    and no cross-layer vector). ``labeled_batch_fn(tokenizer, templates, targets, *,
+    max_length)`` builds the labeled model inputs (default: the package's template fill)
+    and ``neutral_token_mask_fn(attention_mask)`` restricts which neutral tokens are scored
+    (default: every non-pad token). The defaults reproduce CAA exactly.
 
     Youden τ is fit on ``val_split`` labeled + val neutrals and applied to
     ``eval_split`` (test) spec/excl/J.
@@ -977,6 +1077,8 @@ def encode_caa_scores(
     """
     from neutral_protocol import texts_for_split
 
+    score_fn = score_fn or cosine_score
+    id_fn = id_fn or caa_encoder_id
     label_tokens = dict(label_tokens or {"M": "he", "F": "she"})
     classes = [str(c) for c in target_classes]
     eval_df = _subset_df(gender_df, eval_split, max_eval, label_col="label_class")
@@ -1020,8 +1122,11 @@ def encode_caa_scores(
         layer_acts = _extract_gender_all_layer_acts(
             model, tokenizer, df, policy=policy, layers=layers,
             label_tokens=label_tokens, batch_size=batch_size, max_length=max_length,
+            labeled_batch_fn=labeled_batch_fn,
         )
-        concat_acts = np.concatenate([layer_acts[L] for L in layers], axis=1)
+        concat_acts = (
+            np.concatenate([layer_acts[L] for L in layers], axis=1) if aggregates else None
+        )
         neu_concat_parts: Dict[str, List[np.ndarray]] = {key: [] for key, _ in contrasts}
         neu_layer_parts: Dict[str, Dict[int, List[np.ndarray]]] = {
             key: {L: [] for L in layers} for key, _ in contrasts
@@ -1042,6 +1147,7 @@ def encode_caa_scores(
             layer_tok = _extract_neutral_all_layer_acts(
                 model, tokenizer, chunk, policy=policy, layers=layers,
                 batch_size=bs, max_length=max_length, excluded_words=excluded_words,
+                attention_mask_fn=neutral_token_mask_fn,
             )
             n_rows = int(next(iter(layer_tok.values())).shape[0]) if layer_tok else 0
             if n_rows == 0:
@@ -1057,14 +1163,17 @@ def encode_caa_scores(
                             layer_tok[L] = layer_tok[L][idx]
                         n_rows = int(idx.shape[0])
             n_tok += n_rows
-            concat_neu = np.concatenate([layer_tok[L] for L in layers], axis=1)
+            concat_neu = (
+                np.concatenate([layer_tok[L] for L in layers], axis=1) if aggregates else None
+            )
             for vector_key, _meta in contrasts:
-                neu_concat_parts[vector_key].append(
-                    cosine_score(concat_neu, vectors.concat_vec(vector_key))
-                )
+                if aggregates:
+                    neu_concat_parts[vector_key].append(
+                        score_fn(concat_neu, vectors.concat_vec(vector_key))
+                    )
                 for L in layers:
                     neu_layer_parts[vector_key][L].append(
-                        cosine_score(layer_tok[L], vectors.layer_vec(vector_key, L))
+                        score_fn(layer_tok[L], vectors.layer_vec(vector_key, L))
                     )
             del layer_tok, concat_neu
 
@@ -1077,48 +1186,49 @@ def encode_caa_scores(
         for vector_key, meta in contrasts:
             cls = str(meta["target_class"])
             pair = meta.get("pair")
-            mid = caa_encoder_id(cls, policy=policy, part=None, pair=pair)
-            s_cls = cosine_score(concat_acts, vectors.concat_vec(vector_key))
-            scored[mid] = {
-                "cls": cls,
-                "vector_key": vector_key,
-                "ablation": meta.get("ablation"),
-                "pair": pair,
-                "part": None,
-                "score_name": "cosine",
-                "pos": s_cls[side_labels == cls],
-                # Neutrals are keyed by vector_key, not cls: for a two-pole pair
-                # the vector_key is the pair ("F-M") while cls is one pole ("F").
-                # The mean-path below already uses vector_key; match it here.
-                "neu": _cat(neu_concat_parts[vector_key]),
-                "other_by": {o: s_cls[side_labels == o] for o in classes if o != cls},
-            }
-            layer_scores = [
-                cosine_score(layer_acts[L], vectors.layer_vec(vector_key, L)) for L in layers
-            ]
-            layer_neu_scores = [_cat(neu_layer_parts[vector_key][L]) for L in layers]
-            s_mean = np.mean(np.stack(layer_scores, axis=0), axis=0)
-            s_neu_mean = np.mean(np.stack(layer_neu_scores, axis=0), axis=0)
-            scored[caa_encoder_id(cls, policy=policy, part="all", pair=pair)] = {
-                "cls": cls,
-                "vector_key": vector_key,
-                "ablation": meta.get("ablation"),
-                "pair": pair,
-                "part": "all",
-                "score_name": "cosine_mean_layers",
-                "pos": s_mean[side_labels == cls],
-                "neu": s_neu_mean,
-                "other_by": {o: s_mean[side_labels == o] for o in classes if o != cls},
-            }
+            if aggregates:
+                mid = id_fn(cls, policy=policy, part=None, pair=pair)
+                s_cls = score_fn(concat_acts, vectors.concat_vec(vector_key))
+                scored[mid] = {
+                    "cls": cls,
+                    "vector_key": vector_key,
+                    "ablation": meta.get("ablation"),
+                    "pair": pair,
+                    "part": None,
+                    "score_name": score_name,
+                    "pos": s_cls[side_labels == cls],
+                    # Neutrals are keyed by vector_key, not cls: for a two-pole pair
+                    # the vector_key is the pair ("F-M") while cls is one pole ("F").
+                    # The mean-path below already uses vector_key; match it here.
+                    "neu": _cat(neu_concat_parts[vector_key]),
+                    "other_by": {o: s_cls[side_labels == o] for o in classes if o != cls},
+                }
+                layer_scores = [
+                    score_fn(layer_acts[L], vectors.layer_vec(vector_key, L)) for L in layers
+                ]
+                layer_neu_scores = [_cat(neu_layer_parts[vector_key][L]) for L in layers]
+                s_mean = np.mean(np.stack(layer_scores, axis=0), axis=0)
+                s_neu_mean = np.mean(np.stack(layer_neu_scores, axis=0), axis=0)
+                scored[id_fn(cls, policy=policy, part="all", pair=pair)] = {
+                    "cls": cls,
+                    "vector_key": vector_key,
+                    "ablation": meta.get("ablation"),
+                    "pair": pair,
+                    "part": "all",
+                    "score_name": f"{score_name}_mean_layers",
+                    "pos": s_mean[side_labels == cls],
+                    "neu": s_neu_mean,
+                    "other_by": {o: s_mean[side_labels == o] for o in classes if o != cls},
+                }
             for L in layers:
-                s_L = cosine_score(layer_acts[L], vectors.layer_vec(vector_key, L))
-                scored[caa_encoder_id(cls, policy=policy, part=f"L{L}", pair=pair)] = {
+                s_L = score_fn(layer_acts[L], vectors.layer_vec(vector_key, L))
+                scored[id_fn(cls, policy=policy, part=f"L{L}", pair=pair)] = {
                     "cls": cls,
                     "vector_key": vector_key,
                     "ablation": meta.get("ablation"),
                     "pair": pair,
                     "part": f"L{L}",
-                    "score_name": "cosine",
+                    "score_name": score_name,
                     "pos": s_L[side_labels == cls],
                     "neu": _cat(neu_layer_parts[vector_key][L]),
                     "other_by": {o: s_L[side_labels == o] for o in classes if o != cls},
@@ -1200,7 +1310,7 @@ def encode_caa_scores(
             youden_threshold=tau,
             **frozen,
             extras={
-                "backend": "caa",
+                "backend": backend,
                 "act_policy": policy,
                 "score": payload["score_name"],
                 "component_part": payload["part"],
@@ -1229,7 +1339,7 @@ def encode_caa_scores(
         method_metrics[mid] = _metrics_for(mid, payload)
     # A method without a usable validation readout would silently get a test-fit
     # (oracle) Spec_n/Excl; that is an error, not a fallback.
-    require_frozen_rules(method_metrics, context=f"CAA act={policy} encode (test)")
+    require_frozen_rules(method_metrics, context=f"{backend.upper()} act={policy} encode (test)")
 
     return {
         "policy": policy,

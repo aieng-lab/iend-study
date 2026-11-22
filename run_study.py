@@ -202,6 +202,38 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--reft-micro-batch",
+        type=int,
+        default=None,
+        help=(
+            "ReFT-r1: rows per forward/backward inside one optimiser step (gradient accumulation; "
+            "the batch size and the gradient stay the same). Lowers peak GPU memory on large models. "
+            "An execution switch, not part of the config hash."
+        ),
+    )
+    parser.add_argument(
+        "--reft-set",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "ReFT-r1: override a hyperparameter in cfg.raw['reft_r1'] (repeatable, e.g. "
+            "--reft-set lr=0.003 --reft-set n_epochs=10). VALUE is parsed with yaml.safe_load. "
+            "Unknown keys fail fast. All keys except micro_batch_size alter the config hash."
+        ),
+    )
+    parser.add_argument(
+        "--tune-lr-resolution",
+        choices=["coarse", "fine"],
+        default=None,
+        help=(
+            "Bisection grid for --tune-lr: 'coarse' (1/2/5 x 10^k, default) or 'fine' "
+            "(1/1.5/2/3/5/7 x 10^k). Use 'fine' to re-check a 'no_convergent_lr' verdict from "
+            "'coarse' before concluding no learning rate works -- a sparse grid can close a "
+            "bracket around a window it simply never probed. Slurm: TUNE_LR_RESOLUTION=fine."
+        ),
+    )
+    parser.add_argument(
         "--causal-only",
         nargs="+",
         default=None,
@@ -361,15 +393,29 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    from study.gpu_preflight import assert_cuda_if_gpu_allocated
+
+    assert_cuda_if_gpu_allocated()
     if args.causal_only:
         args.refresh_causal = True
 
     tasks = [args.task] if args.task else list_tasks()
+    from study.config import parse_reft_set
+    from reft_eval import ReftR1Config
+
+    reft_overrides = parse_reft_set(args.reft_set)
+    if args.reft_micro_batch is not None:
+        reft_overrides["micro_batch_size"] = int(args.reft_micro_batch)
+    if reft_overrides:
+        ReftR1Config.from_mapping(reft_overrides)
+
     cli_overrides: dict = {
         "methods": args.methods,
         "train_splits": args.train_splits,
         "no_rerun_orphaned_artifacts": bool(args.no_rerun_orphans),
         "tune_lr": bool(args.tune_lr),
+        "tune_lr_resolution": args.tune_lr_resolution,
+        **({"reft_r1": reft_overrides} if reft_overrides else {}),
         "train_ablations": (
             [p for a in args.train_ablations for p in str(a).replace(",", " ").split()]
             if args.train_ablations

@@ -20,6 +20,11 @@ source "${ROOT}/scripts/_cluster_env.sh"
 
 : "${REMOTE:=slurm}"
 : "${SYNC_GRADIEND_PACKAGE:=1}"
+# Optional: send a DIFFERENT package checkout (e.g. a feature-branch worktree) to its own remote dir, leaving the
+# cluster's main package untouched.  Both are paths; PKG_REMOTE is relative to $CLUSTER_USER_DIR.
+#   PKG_LOCAL=/c/Git/gradiend-hybrid/gradiend PKG_REMOTE=hybrid_native/gradiend/gradiend bash scripts/rsync_to_slurm.sh --go
+: "${PKG_LOCAL:=}"
+: "${PKG_REMOTE:=}"
 
 PARENT="$(dirname "${ROOT}")"
 REPO_NAME="$(basename "${ROOT}")"
@@ -33,7 +38,14 @@ GO=0
 if [[ "${1:-}" == "--go" || "${1:-}" == "-y" ]]; then GO=1; fi
 
 MEMBERS=("${REPO_NAME}")
-if [[ "${SYNC_GRADIEND_PACKAGE}" == "1" && -d "${PARENT}/${PKG_REL}" ]]; then
+TAR_PKG=()   # extra tar arguments for an overridden package source (see PKG_LOCAL)
+if [[ -n "${PKG_LOCAL}" ]]; then
+  [[ -n "${PKG_REMOTE}" ]] || { echo "error: PKG_LOCAL needs PKG_REMOTE (path under ${CLUSTER_USER_DIR:-\$CLUSTER_USER_DIR})" >&2; exit 1; }
+  [[ -d "${PKG_LOCAL}" ]] || { echo "error: PKG_LOCAL=${PKG_LOCAL} is not a directory" >&2; exit 1; }
+  PKG_NAME="$(basename "${PKG_LOCAL}")"
+  TAR_PKG=(-C "$(dirname "${PKG_LOCAL}")" --transform "s#^${PKG_NAME}/#${PKG_REMOTE}/#" "${PKG_NAME}")
+  MEMBERS+=("${PKG_LOCAL} -> ${CLUSTER_USER_DIR}/${PKG_REMOTE}")
+elif [[ "${SYNC_GRADIEND_PACKAGE}" == "1" && -d "${PARENT}/${PKG_REL}" ]]; then
   MEMBERS+=("${PKG_REL}")
 else
   echo "note: sibling core package not found at ${PARENT}/${PKG_REL}; syncing repo only"
@@ -67,14 +79,27 @@ EXCLUDES=(
   --exclude="*.pyc"
 )
 
+TAR_MEMBERS=("${MEMBERS[@]}")
+if [[ -n "${PKG_LOCAL}" ]]; then TAR_MEMBERS=("${REPO_NAME}"); fi
+TAR_LAYER_SEL=()
+if [[ -d "${ROOT}/analysis/tables/layer_selection" ]]; then
+  for _lsf in layer_selection_decisions.csv layer_selection_long.csv; do
+    if [[ -f "${ROOT}/analysis/tables/layer_selection/${_lsf}" ]]; then
+      TAR_LAYER_SEL+=("layer_selection/${_lsf}")
+    fi
+  done
+  if [[ ${#TAR_LAYER_SEL[@]} -gt 0 ]]; then
+    TAR_LAYER_SEL=(-C "${ROOT}/analysis/tables" --transform "s#^layer_selection/#${R}/analysis/tables/layer_selection/#" "${TAR_LAYER_SEL[@]}")
+  fi
+fi
 echo "from: ${PARENT}  members: ${MEMBERS[*]}"
 echo "to:   ${REMOTE}:${CLUSTER_USER_DIR}  (no delete)"
 
 if [[ "${GO}" == "0" ]]; then
   echo "(dry-run: file list, no ssh; pass --go to copy)"
-  tar -C "${PARENT}" "${EXCLUDES[@]}" -cf - "${MEMBERS[@]}" | tar -tf - | sed -n '1,400p'
-  N="$(tar -C "${PARENT}" "${EXCLUDES[@]}" -cf - "${MEMBERS[@]}" | tar -tf - | grep -vc '/$' || true)"
-  B="$(tar -C "${PARENT}" "${EXCLUDES[@]}" -cf - "${MEMBERS[@]}" | wc -c)"
+  tar "${EXCLUDES[@]}" -C "${PARENT}" "${TAR_MEMBERS[@]}" "${TAR_PKG[@]}" "${TAR_LAYER_SEL[@]}" -cf - | tar -tf - | sed -n '1,400p'
+  N="$(tar "${EXCLUDES[@]}" -C "${PARENT}" "${TAR_MEMBERS[@]}" "${TAR_PKG[@]}" "${TAR_LAYER_SEL[@]}" -cf - | tar -tf - | grep -vc '/$' || true)"
+  B="$(tar "${EXCLUDES[@]}" -C "${PARENT}" "${TAR_MEMBERS[@]}" "${TAR_PKG[@]}" "${TAR_LAYER_SEL[@]}" -cf - | wc -c)"
   echo "... ${N} files, $((B / 1024 / 1024)) MiB uncompressed (first 400 paths shown)"
   exit 0
 fi
@@ -89,7 +114,7 @@ if [[ -z "${SSH_BIN}" ]]; then
   SSH_BIN="${SSH_BIN:-ssh}"
 fi
 echo "Sending over one ssh connection (${SSH_BIN}) -- enter the password once..."
-tar -C "${PARENT}" "${EXCLUDES[@]}" -czf - "${MEMBERS[@]}" \
+tar "${EXCLUDES[@]}" -C "${PARENT}" "${TAR_MEMBERS[@]}" "${TAR_PKG[@]}" "${TAR_LAYER_SEL[@]}" -czf - \
   | "${SSH_BIN}" -o ClearAllForwardings=yes -o ConnectTimeout=15 "${REMOTE}" \
       "mkdir -p '${CLUSTER_USER_DIR}' && tar -xzf - -C '${CLUSTER_USER_DIR}' --no-same-owner"
 echo "Synced ${MEMBERS[*]} to ${REMOTE}:${CLUSTER_USER_DIR} (remote-only files untouched)."

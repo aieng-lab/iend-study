@@ -5,6 +5,18 @@ from __future__ import annotations
 from typing import List, Optional, Sequence, Tuple
 
 
+REFT_BACKEND = "reft_r1"
+# ReFT-r1 is one-pole only: one learned direction per (class, layer), positives = the class,
+# negatives = neutral TRAIN examples. Method ids are ``reft_r1:C:L<n>``.
+REFT_BACKENDS: Tuple[str, ...] = (REFT_BACKEND,)
+# Stamp of the training/readout protocol stored in ``raw.reft_r1``. A stored result with a
+# different stamp is never reused.  v1 = package fill without the leading space, rival rows as
+# negatives and the first position inside the top-k (buggy); v2 = canonical items, neutral
+# negatives, first real position excluded.
+# v5 = one valid supervised token per neutral example, context truncated after that target.
+REFT_R1_PROTOCOL_VERSION = 5
+
+
 def sorted_pair(a: str, b: str) -> Tuple[str, str]:
     left, right = sorted([str(a), str(b)])
     return left, right

@@ -45,7 +45,7 @@ def test_method_filter_restricts_expanded_cells():
     assert [job["methods"] for job in jobs] == ["gradiend", "sae"]
 
 
-def test_large_models_get_conservative_method_specific_profiles():
+def test_large_models_run_on_a100s_not_h200():
     defaults = load_slurm_profile_defaults(Path("configs/slurm_profiles.yaml"))
     jobs = build_jobs(
         models=MODELS,
@@ -59,21 +59,39 @@ def test_large_models_get_conservative_method_specific_profiles():
         (job["model"], job["methods"]): job["slurm_profile"] for job in jobs
     }
     for model in MODELS:
-        assert by_model_method[(model, "gradiend")] == "gpumem-141-1x"
+        assert by_model_method[(model, "gradiend")] == "gpumem-80-1x"
         assert by_model_method[(model, "actiend")] == "gpumem-80-1x"
-        assert by_model_method[(model, "cga")] == "gpumem-141-host128-1x"
-        assert by_model_method[(model, "caga")] == "gpumem-80-1x"
-        assert by_model_method[(model, "agiend")] == "gpumem-141-1x"
+        assert by_model_method[(model, "cga")] == "gpumem-80-host128-1x"
+        assert by_model_method[(model, "caga")] == "gpumem-48-1x"  # weights + small activation-gradient overhead
+        assert by_model_method[(model, "agiend")] == "gpumem-80-1x"
         assert by_model_method[(model, "caa")] == "gpumem-48-1x"
-    assert by_model_method[("llama-3.1-8b", "sae")] == "gpumem-80-1x"
-    assert by_model_method[("qwen3.5-9b-base", "sae")] == "gpumem-80-1x"
+        assert by_model_method[(model, "sae")] == "gpumem-48-1x"  # measured peak <= 35 GiB on 8-9B models
+    assert not any("141" in profile for profile in by_model_method.values())
 
-    assert profile_groups(jobs) == [
-        ("gpumem-141-1x", "0,6,7,13"),
-        ("gpumem-80-1x", "1,2,5,8,9,12"),
-        ("gpumem-48-1x", "3,10"),
-        ("gpumem-141-host128-1x", "4,11"),
-    ]
+
+def test_no_production_model_except_70b_draft_needs_an_h200():
+    """FAITH has one H200 node; only the 70B draft may still request one."""
+    import yaml
+
+    table = yaml.safe_load(Path("configs/slurm_profiles.yaml").read_text(encoding="utf-8"))
+    h200 = {
+        (model, method)
+        for model, methods in (table.get("models") or {}).items()
+        for method, profile in (methods or {}).items()
+        if "141" in str(profile)
+    }
+    assert {model for model, _ in h200} <= {"llama-3.3-70b-instruct"}
+
+
+def test_every_mapped_profile_exists():
+    import yaml
+
+    table = yaml.safe_load(Path("configs/slurm_profiles.yaml").read_text(encoding="utf-8"))
+    profiles = set((table.get("defaults") or {}).values())
+    for methods in (table.get("models") or {}).values():
+        profiles |= set((methods or {}).values())
+    missing = sorted(p for p in profiles if not Path(f"slurm/profiles/{p}.sh").is_file())
+    assert not missing
 
 
 def test_explicit_profile_overrides_every_method_default():
@@ -107,7 +125,30 @@ def test_every_configured_profile_exists_and_small_models_use_safe_floor():
         array_by_method=True,
         slurm_profile_defaults=defaults,
     )
-    assert {job["slurm_profile"] for job in jobs} == {"gpumem-24-1x"}
+    # <= ~2B models run on RTX 3090 / L40 / L40S only (A100 and H200 stay free for 8B+ models).
+    assert {job["slurm_profile"] for job in jobs} == {"small-rtx-l40-1x"}
+
+
+def test_small_model_profile_never_matches_a100_or_h200_nodes():
+    text = Path("slurm/profiles/small-rtx-l40-1x.sh").read_text(encoding="utf-8")
+    constraint = [l for l in text.splitlines() if l.startswith("SBATCH_CONSTRAINT=")][0]
+    nodes = set(constraint.split("=", 1)[1].strip("'\" ").split("|"))
+    assert nodes <= {"viserion", "skadi", "corellia"}  # RTX 3090, L40, L40S
+    assert not nodes & {"rhaegal", "starforge", "kuat2"}  # A100 / A100 / H200
+
+
+def test_small_models_use_the_rtx_l40_profile_for_every_method():
+    defaults = load_slurm_profile_defaults(Path("configs/slurm_profiles.yaml"))
+    small = ["gpt2-small", "pythia-70m-deduped", "gemma-3-1b-pt", "qwen3.5-2b-base", "gemma-2-2b"]
+    jobs = build_jobs(
+        models=small,
+        tasks=["gender_en"],
+        suite="core",
+        array_by_method=True,
+        slurm_profile_defaults=defaults,
+    )
+    assert jobs
+    assert {job["slurm_profile"] for job in jobs} == {"small-rtx-l40-1x"}
 
 
 def test_core_activation_gradient_methods_have_profiles():
@@ -125,10 +166,10 @@ def test_core_activation_gradient_methods_have_profiles():
         (job["model"], job["methods"], job["slurm_profile"])
         for job in jobs
     } == {
-        ("gpt2-small", "caga", "gpumem-24-1x"),
-        ("gpt2-small", "agiend", "gpumem-24-1x"),
-        ("pythia-70m-deduped", "caga", "gpumem-24-1x"),
-        ("pythia-70m-deduped", "agiend", "gpumem-24-1x"),
+        ("gpt2-small", "caga", "small-rtx-l40-1x"),
+        ("gpt2-small", "agiend", "small-rtx-l40-1x"),
+        ("pythia-70m-deduped", "caga", "small-rtx-l40-1x"),
+        ("pythia-70m-deduped", "agiend", "small-rtx-l40-1x"),
     }
 
 
@@ -146,11 +187,8 @@ def test_27b_assigns_every_core_method_the_safe_profile():
     }
     by_method = {job["methods"]: job["slurm_profile"] for job in jobs}
     assert {by_method[method] for method in ("gradiend", "cga", "agiend")} == {
-        "gpumem-141-3x"
+        "gpumem-80-4x"
     }
     assert {by_method[method] for method in ("caga", "actiend", "sae", "caa")} == {
-        "gpumem-141-host128-1x"
+        "gpumem-80-host128-2x"
     }
-    assert {
-        by_method[method] for method in ("actiend", "sae", "caa")
-    } == {"gpumem-141-host128-1x"}
